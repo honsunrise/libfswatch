@@ -1,0 +1,42 @@
+[package]
+name = "nsh-file-watcher"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "Apache-2.0"
+description = "Cross-platform filesystem watcher with debouncing, .gitignore filtering, and NSH capability enforcement"
+homepage = "https://github.com/honsunrise/nsh-file-watcher"
+repository = "https://github.com/honsunrise/nsh-file-watcher"
+keywords = ["nsh", "nshm", "file-watcher", "notify", "filesystem"]
+categories = ["filesystem"]
+readme = "README.md"
+include = [
+  "/src/**",
+  "/examples/**",
+  "/tests/**",
+  "/README.md",
+  "/LICENSE-APACHE",
+  "/Cargo.toml",
+  "/nsh.json",
+]
+
+[dependencies]
+globset = "0.4"
+ignore = "0.4"
+notify = "9"
+nsh-core = { version = "=0.11.1", default-features = false }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["sync", "time", "rt"] }
+
+[target.'cfg(windows)'.dependencies]
+same-file = "1"
+
+[dev-dependencies]
+nsh-core = { version = "=0.11.1", features = ["declarations"] }
+nsh-engine = { version = "=0.11.1", default-features = false }
+nsh-testing = { version = "=0.11.1", features = ["bundle"] }
+tempfile = "3"
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
