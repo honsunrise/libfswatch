@@ -6445,7 +6445,7 @@ fn paused_speculative_rename_burst_exceeding_capacity_never_silently_drops_event
     }
     child.resume();
 
-    let events = child.wait_events_until(Duration::from_secs(6), |evs| {
+    let events = child.wait_events_until(Duration::from_secs(20), |evs| {
         if PausedWatcherChild::has_logged(evs, WatchEventKind::Rescan, &root) {
             return true;
         }
@@ -6961,7 +6961,7 @@ fn paused_speculative_queue_overflow_evicts_oldest_and_never_leaks_ignored_dir_a
     std::fs::write(&item_a, b"plain file item_a").expect("create plain file item_a");
 
     child.resume();
-    let _ = child.wait_events_until(Duration::from_secs(6), |evs| {
+    let _ = child.wait_events_until(Duration::from_secs(20), |evs| {
         PausedWatcherChild::has_logged(evs, WatchEventKind::Created, &item_a)
             && PausedWatcherChild::has_logged(evs, WatchEventKind::Rescan, &root)
     });

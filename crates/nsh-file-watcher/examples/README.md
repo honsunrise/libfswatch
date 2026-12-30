@@ -1,6 +1,6 @@
 # nsh-file-watcher Examples
 
-Standalone [Native Shell (NSH)](https://nsh.dev) (`0.11.1`) TSX application demonstrating cross-platform filesystem watching with `nsh-file-watcher`.
+Standalone [Native Shell (NSH)](https://nsh.dev) (`0.11.1`) TSX application demonstrating cross-platform filesystem watching with `nsh-file-watcher` (backed by [`libfswatch`](https://github.com/honsunrise/libfswatch)).
 
 | Example | APIs Demonstrated | Capabilities |
 | --- | --- | --- |
@@ -11,7 +11,7 @@ Standalone [Native Shell (NSH)](https://nsh.dev) (`0.11.1`) TSX application demo
 Add `nsh-file-watcher` to your app's `nsh.json`:
 
 ```sh
-nsh add --path /path/to/nsh-file-watcher
+nsh add --path /path/to/libfswatch/crates/nsh-file-watcher
 ```
 
 Declare `capabilities.fs.read` for watched roots (and `capabilities.fs.write` if the app creates or edits files in the watched directory):
@@ -36,7 +36,7 @@ Declare `capabilities.fs.read` for watched roots (and `capabilities.fs.write` if
 ## Running the Example
 
 ```sh
-devenv shell -- nsh run examples/workspace-watcher
+devenv shell -- nsh run crates/nsh-file-watcher/examples/workspace-watcher
 ```
 
 ## Automated Headless Verification
@@ -44,5 +44,5 @@ devenv shell -- nsh run examples/workspace-watcher
 The example (`App.tsx` and `App.test.tsx`) is verified end-to-end against real OS filesystem notifications by the integration test suite:
 
 ```sh
-devenv shell -- cargo test --locked --test examples_e2e
+devenv shell -- cargo test -p nsh-file-watcher --test examples_e2e
 ```

@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use notify::event::{EventKind, ModifyKind};
-use nsh_core::element::{JsObject, PropEnum};
 use serde::{Deserialize, Serialize};
 
-/// High-level filesystem event kind exposed to Rust and JS/TSX consumers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, PropEnum)]
+/// High-level filesystem event kind exposed to Rust and optional JS/TSX consumers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "nsh", derive(nsh_core::element::PropEnum))]
 #[serde(rename_all = "camelCase")]
 pub enum WatchEventKind {
     /// A file or directory was created.
@@ -29,7 +29,8 @@ pub enum WatchEventKind {
 }
 
 /// A debounced filesystem change event delivered to listeners.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsObject)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "nsh", derive(nsh_core::element::JsObject))]
 pub struct FileEvent {
     /// Kind of change observed.
     pub kind: WatchEventKind,

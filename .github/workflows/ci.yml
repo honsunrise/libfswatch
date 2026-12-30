@@ -42,8 +42,11 @@ jobs:
 
       - name: Check docs and package
         run: |
-          cargo doc --no-deps
-          cargo package --list
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+          cargo package -p libfswatch --list | tee /tmp/libfswatch-pkg.list
+          grep -qx 'LICENSE-APACHE' /tmp/libfswatch-pkg.list
+          cargo package -p nsh-file-watcher --list | tee /tmp/nsh-file-watcher-pkg.list
+          grep -qx 'LICENSE-APACHE' /tmp/nsh-file-watcher-pkg.list
 
   test:
     name: test (${{ matrix.os }})
@@ -61,9 +64,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run Clippy
+        shell: bash
         run: |
-          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p libfswatch --no-default-features --all-targets -- -D warnings
 
-      - name: Run tests
+      - name: Run tests (workspace, standalone core, and headless TSX example E2E)
+        shell: bash
         run: |
-          cargo test --locked
+          cargo test --workspace
+          cargo test -p libfswatch --no-default-features

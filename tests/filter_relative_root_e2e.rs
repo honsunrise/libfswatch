@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use nsh_file_watcher::WatchFilter;
+use libfswatch::WatchFilter;
 
 struct CwdGuard(PathBuf);
 

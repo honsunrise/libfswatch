@@ -1,30 +1,27 @@
-//! Cross-platform filesystem watcher for Native Shell (`nsh-file-watcher`).
+//! Cross-platform pure-Rust filesystem watcher (`libfswatch`).
 //!
 //! Wraps [`notify`] with event debouncing/coalescing, `.gitignore` / `.ignore` / glob
-//! filtering, and NSH `capabilities.fs.read` sandbox + symlink containment enforcement.
+//! filtering, and symlink-safe root containment with pluggable [`PathPolicy`] hooks.
 
 #![deny(missing_docs)]
+#![forbid(unsafe_code)]
 
-pub mod auth;
 pub mod debounce;
 pub mod error;
 pub mod filter;
+pub mod policy;
 pub mod watcher;
 
-pub use auth::{
-    AuthorizedWatchTarget, authorize_watch_path, is_contained_in_root, is_event_path_contained,
-    resolve_lexical_watch_path, resolve_watch_path, resolve_without_following_leaf,
-};
 pub use debounce::{EventCoalescer, FileEvent, WatchEventKind, encode_native_path_bytes, map_notify_kind};
-pub use error::WatcherError;
+pub use error::{ERR_ACCESS_DENIED, WatcherError, io_error_code};
 pub use filter::WatchFilter;
-pub use watcher::{
-    FileWatcher, FileWatcherModule, ResolvedWatchOptions, WatchCallbackBatch, WatchEngine, WatchOptions,
-    WatchStream,
+pub use policy::{
+    AllowAllPolicy, AllowedRootsPolicy, AncestorCheck, MAX_SYMLINK_DEPTH, PathPolicy, WatchTarget,
+    apply_symlink_target, canonicalize_nearest_ancestor, is_contained_in_root_with_policy,
+    is_event_path_contained_with_policy, is_path_contained_in_root, normalize_lexical,
+    verify_canonical_ancestors_are_real_dirs,
 };
-
-/// Native Shell (`nshm`) entry point exporting `FileWatcher` and `watch` under `"nsh-file-watcher"`.
-#[nsh_core::prelude::native_module("nsh-file-watcher")]
-fn native(registry: &mut nsh_core::prelude::Registry) {
-    registry.class::<FileWatcher>().module::<FileWatcherModule>();
-}
+pub use watcher::{
+    BatchSink, CancelSignal, JS_DELIVERY_QUEUE_CAPACITY, ResolvedWatchOptions, WatchEngine, WatchOptions,
+    WatchStream, WeakCancelSignal,
+};

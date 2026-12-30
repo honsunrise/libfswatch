@@ -2230,6 +2230,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
+name = "libfswatch"
+version = "0.1.1"
+dependencies = [
+ "globset",
+ "ignore",
+ "notify",
+ "nsh-core",
+ "same-file",
+ "serde",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "libloading"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2676,16 +2690,13 @@ dependencies = [
 
 [[package]]
 name = "nsh-file-watcher"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
- "globset",
- "ignore",
+ "libfswatch",
  "notify",
  "nsh-core",
  "nsh-engine",
  "nsh-testing",
- "same-file",
- "serde",
  "tempfile",
  "tokio",
 ]

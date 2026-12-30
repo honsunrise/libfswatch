@@ -1,11 +1,9 @@
-//! Core watcher engine and NSH `#[class]` / `#[module]` bindings.
+//! Core pure-Rust filesystem watcher engine, debouncer loop, and cancellation-aware stream.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc as std_mpsc};
 use std::task::Poll;
@@ -14,21 +12,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use notify::event::{CreateKind, DataChange, EventKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher, WatcherKind};
-use nsh_core::access::{Access, TrustedPaths};
-use nsh_core::element::{
-    CallCx, Callback, CallbackArgs, ClassDef, JsError, JsHost, JsObject, JsOwned, PropError, Spawned, Stop,
-    System, TsTypes, class, module, spawn,
-};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
-use crate::auth::{
-    AuthorizedWatchTarget, authorize_watch_path, is_contained_in_root, is_event_path_contained,
-    resolve_lexical_watch_path, resolve_watch_path, resolve_without_following_leaf,
-};
 use crate::debounce::{EventCoalescer, FileEvent, WatchEventKind, encode_native_path_bytes, map_notify_kind};
 use crate::error::WatcherError;
 use crate::filter::WatchFilter;
+use crate::policy::{
+    AllowAllPolicy, AncestorCheck, PathPolicy, WatchTarget, is_contained_in_root_with_policy,
+    is_event_path_contained_with_policy, verify_canonical_ancestors_are_real_dirs,
+};
 
 const DEFAULT_RECURSIVE: bool = true;
 const DEFAULT_DEBOUNCE_MS: u32 = 100;
@@ -43,7 +36,8 @@ const PENDING_TERMINATION_GRACE: Duration = Duration::from_millis(25);
 const RECREATED_CONFLICT_WINDOW: Duration = Duration::from_millis(250);
 const SPECULATIVE_RENAME_HOLD: Duration = Duration::from_millis(20);
 const MAX_DRAIN_PER_TICK: usize = 256;
-const JS_DELIVERY_QUEUE_CAPACITY: usize = 256;
+/// Default bounded queue capacity for streaming event batches before coalescing into a `Rescan`.
+pub const JS_DELIVERY_QUEUE_CAPACITY: usize = 256;
 
 #[cfg(unix)]
 type FileId = (u64, u64);
@@ -120,8 +114,9 @@ fn read_target_identity(path: &Path) -> std::io::Result<TargetIdentity> {
     }
 }
 
-/// User-facing options for [`FileWatcher`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsObject)]
+/// User-facing options for configuring a filesystem watcher.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "nsh", derive(nsh_core::element::JsObject))]
 pub struct WatchOptions {
     /// Watch subdirectories recursively (`true` by default).
     pub recursive: Option<bool>,
@@ -164,60 +159,27 @@ impl ResolvedWatchOptions {
     }
 }
 
-/// Cancellation-checked [`CallbackArgs`] wrapper for delivering [`FileEvent`] batches to JS.
-///
-/// Preserves the exact `(value: FileEvent[]) => void` TypeScript callback signature while
-/// re-checking the subscription's cancellation flag immediately before JS invocation so calls
-/// already queued in NSH's JS batch are skipped after `stop()`, `unwatch()`, or `close()`.
-pub struct WatchCallbackBatch {
-    events: Vec<FileEvent>,
-    cancelled: Arc<AtomicBool>,
-}
-
-impl WatchCallbackBatch {
-    /// Wraps `events` with the subscription's cancellation flag.
-    pub fn new(events: Vec<FileEvent>, cancelled: Arc<AtomicBool>) -> Self {
-        Self { events, cancelled }
-    }
-}
-
-impl CallbackArgs for WatchCallbackBatch {
-    const ARITY: usize = <Vec<FileEvent> as CallbackArgs>::ARITY;
-
-    fn ts_params(types: &mut TsTypes, names: &[&str]) -> String {
-        <Vec<FileEvent> as CallbackArgs>::ts_params(types, names)
-    }
-
-    fn into_js_args<'a>(self, host: &'a dyn JsHost) -> Result<Vec<JsOwned<'a>>, PropError> {
-        if self.cancelled.load(Ordering::SeqCst) {
-            return Err(PropError("file watch cancelled".to_owned()));
-        }
-        self.events.into_js_args(host)
-    }
-
-    fn classes(out: &mut Vec<&'static ClassDef>) {
-        <Vec<FileEvent> as CallbackArgs>::classes(out);
-    }
-}
-
 #[derive(Debug)]
 struct CancelInner {
     flag: Arc<AtomicBool>,
     tx: watch::Sender<bool>,
 }
 
+/// Shared cancellation handle coordinating watcher engine teardown and async stream wakeup.
 #[derive(Clone, Debug)]
-struct CancelSignal {
+pub struct CancelSignal {
     inner: Arc<CancelInner>,
 }
 
+/// Weak reference to a [`CancelSignal`] used to cancel draining subscriptions without keeping them alive.
 #[derive(Clone, Debug)]
-struct WeakCancelSignal {
+pub struct WeakCancelSignal {
     inner: Weak<CancelInner>,
 }
 
 impl CancelSignal {
-    fn new() -> Self {
+    /// Creates an active, uncancelled signal.
+    pub fn new() -> Self {
         let (tx, _) = watch::channel(false);
         Self {
             inner: Arc::new(CancelInner {
@@ -227,36 +189,49 @@ impl CancelSignal {
         }
     }
 
-    fn cancel(&self) {
+    /// Marks the signal as cancelled and notifies all subscribers.
+    pub fn cancel(&self) {
         self.inner.flag.store(true, Ordering::SeqCst);
         let _ = self.inner.tx.send(true);
     }
 
-    fn downgrade(&self) -> WeakCancelSignal {
+    /// Downgrades to a [`WeakCancelSignal`].
+    pub fn downgrade(&self) -> WeakCancelSignal {
         WeakCancelSignal {
             inner: Arc::downgrade(&self.inner),
         }
     }
 
-    fn flag(&self) -> Arc<AtomicBool> {
+    /// Returns the shared atomic cancellation flag.
+    pub fn flag(&self) -> Arc<AtomicBool> {
         self.inner.flag.clone()
     }
 
-    fn subscribe(&self) -> watch::Receiver<bool> {
+    /// Subscribes to cancellation notifications.
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
         self.inner.tx.subscribe()
     }
 }
 
+impl Default for CancelSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl WeakCancelSignal {
-    fn is_alive(&self) -> bool {
+    /// Returns `true` if any strong [`CancelSignal`] holder still exists.
+    pub fn is_alive(&self) -> bool {
         self.inner.strong_count() > 0
     }
 
-    fn has_other_holders(&self) -> bool {
+    /// Returns `true` if more than one strong [`CancelSignal`] holder exists.
+    pub fn has_other_holders(&self) -> bool {
         self.inner.strong_count() > 1
     }
 
-    fn cancel(&self) {
+    /// Cancels the underlying signal if it is still alive.
+    pub fn cancel(&self) {
         if let Some(inner) = self.inner.upgrade() {
             inner.flag.store(true, Ordering::SeqCst);
             let _ = inner.tx.send(true);
@@ -297,9 +272,13 @@ enum WorkerMsg {
     Stop,
 }
 
-enum BatchSink {
+/// Delivery channel used by [`WatchEngine`] to emit debounced [`FileEvent`] batches.
+pub enum BatchSink {
+    /// Unbounded channel forwarding every debounced batch without dropping.
     Unbounded(mpsc::UnboundedSender<Vec<FileEvent>>),
+    /// Bounded channel that coalesces dropped batches into a single [`WatchEventKind::Rescan`] event.
     Bounded {
+        /// Bounded sender half.
         tx: mpsc::Sender<Vec<FileEvent>>,
         /// Set whenever `try_send` hits capacity; coalesces dropped batches into one `Rescan`.
         overflow_rescan: Arc<AtomicBool>,
@@ -347,11 +326,11 @@ fn make_rescan_event(canonical_path: &Path) -> FileEvent {
 
 /// Cancellation-aware bounded receiver of debounced filesystem event batches.
 ///
-/// Once the underlying watch is stopped via [`Stop`], [`FileWatcher::unwatch`], or
-/// [`FileWatcher::close`], [`WatchStream::recv`] returns `None` immediately and discards
-/// any already-queued batches (including terminal batches after `MOVE_SELF`/`DELETE_SELF`).
-/// If the consumer falls behind the bounded queue capacity, dropped batches coalesce into
-/// a single [`WatchEventKind::Rescan`] event delivered as soon as the consumer resumes.
+/// Once the underlying watch is stopped or cancelled, [`WatchStream::recv`] returns `None`
+/// immediately and discards any already-queued batches (including terminal batches after
+/// `MOVE_SELF`/`DELETE_SELF`). If the consumer falls behind the bounded queue capacity,
+/// dropped batches coalesce into a single [`WatchEventKind::Rescan`] event delivered as soon
+/// as the consumer resumes.
 #[derive(Debug)]
 pub struct WatchStream {
     rx: mpsc::Receiver<Vec<FileEvent>>,
@@ -362,6 +341,23 @@ pub struct WatchStream {
 }
 
 impl WatchStream {
+    /// Creates a [`WatchStream`] from its bounded receiver, overflow flag, canonical path, and cancellation signal.
+    pub fn from_parts(
+        rx: mpsc::Receiver<Vec<FileEvent>>,
+        overflow_rescan: Arc<AtomicBool>,
+        canonical_path: PathBuf,
+        cancel: CancelSignal,
+    ) -> Self {
+        let cancel_rx = cancel.subscribe();
+        Self {
+            rx,
+            overflow_rescan,
+            canonical_path,
+            cancel,
+            cancel_rx,
+        }
+    }
+
     fn drain_overflow_batch(&mut self, initial: Option<Vec<FileEvent>>) -> Vec<FileEvent> {
         let mut retained = Vec::new();
         if let Some(batch) = initial {
@@ -430,9 +426,9 @@ impl WatchStream {
     }
 }
 
-/// Running OS watcher + debouncing worker for a single authorized target.
+/// Running OS watcher + debouncing worker for a single target.
 pub struct WatchEngine {
-    target: AuthorizedWatchTarget,
+    target: WatchTarget,
     cancel: CancelSignal,
     terminated: Arc<AtomicBool>,
     worker_tx: std_mpsc::Sender<WorkerMsg>,
@@ -441,34 +437,40 @@ pub struct WatchEngine {
 }
 
 impl WatchEngine {
-    /// Starts watching `target` with explicit configuration and forwards debounced batches to `tx`.
+    /// Starts watching `target` with explicit configuration using [`AllowAllPolicy`] and forwards
+    /// debounced batches to `tx`.
     pub fn start(
-        target: AuthorizedWatchTarget,
+        target: WatchTarget,
         options: ResolvedWatchOptions,
-        paths: TrustedPaths,
-        data_dir: PathBuf,
-        access: Arc<Access>,
+        tx: mpsc::UnboundedSender<Vec<FileEvent>>,
+    ) -> Result<Self, WatcherError> {
+        Self::start_with_policy(target, options, Arc::new(AllowAllPolicy), tx)
+    }
+
+    /// Starts watching `target` with explicit configuration and a custom [`PathPolicy`], forwarding
+    /// debounced batches to `tx`.
+    pub fn start_with_policy(
+        target: WatchTarget,
+        options: ResolvedWatchOptions,
+        policy: Arc<dyn PathPolicy>,
         tx: mpsc::UnboundedSender<Vec<FileEvent>>,
     ) -> Result<Self, WatcherError> {
         Self::start_with_callbacks(
             target,
             options,
-            paths,
-            data_dir,
-            access,
+            policy,
             BatchSink::Unbounded(tx),
             CancelSignal::new(),
             None,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn start_with_callbacks(
-        target: AuthorizedWatchTarget,
+    /// Starts watching `target` with full control over the [`PathPolicy`], [`BatchSink`],
+    /// [`CancelSignal`], and termination callback.
+    pub fn start_with_callbacks(
+        target: WatchTarget,
         options: ResolvedWatchOptions,
-        paths: TrustedPaths,
-        data_dir: PathBuf,
-        access: Arc<Access>,
+        policy: Arc<dyn PathPolicy>,
         tx: BatchSink,
         cancel: CancelSignal,
         on_terminated: Option<Box<dyn FnOnce() + Send>>,
@@ -486,7 +488,7 @@ impl WatchEngine {
             &options.ignore_patterns,
             &options.include_patterns,
         )?
-        .with_access(paths.clone(), data_dir.clone(), access.clone());
+        .with_policy(policy.clone());
 
         let path_types =
             PathTypeTracker::seed_with_filter(&target.canonical_path, options.recursive, Some(&filter));
@@ -536,7 +538,7 @@ impl WatchEngine {
         let recursive = options.recursive;
 
         let worker_thread = thread::Builder::new()
-            .name("nsh-file-watcher".to_owned())
+            .name("libfswatch".to_owned())
             .spawn(move || {
                 run_debounce_loop(
                     worker_rx,
@@ -554,9 +556,7 @@ impl WatchEngine {
                     recursive,
                     canonical_path,
                     canonical_root,
-                    paths,
-                    data_dir,
-                    access,
+                    policy,
                     debounce,
                     tx,
                     on_terminated,
@@ -577,8 +577,8 @@ impl WatchEngine {
         })
     }
 
-    /// Returns the authorized target being watched.
-    pub fn target(&self) -> &AuthorizedWatchTarget {
+    /// Returns the target being watched.
+    pub fn target(&self) -> &WatchTarget {
         &self.target
     }
 
@@ -587,15 +587,18 @@ impl WatchEngine {
         self.cancel.flag()
     }
 
-    fn is_terminated(&self) -> bool {
+    /// Returns `true` if the background watcher worker has already terminated.
+    pub fn is_terminated(&self) -> bool {
         self.terminated.load(Ordering::SeqCst)
     }
 
-    fn mark_terminated(&self) {
+    /// Marks this engine as terminated so dropping it skips setting the external cancellation flag.
+    pub fn mark_terminated(&self) {
         self.terminated.store(true, Ordering::SeqCst);
     }
 
-    fn mark_stopped(&self) {
+    /// Signals cancellation without yet joining the background worker thread.
+    pub fn mark_stopped(&self) {
         self.cancel.cancel();
     }
 
@@ -1575,19 +1578,19 @@ fn check_identity(path: &Path, expected: Option<&TargetIdentity>) -> IdentityChe
     let Some(expected_id) = expected else {
         return IdentityCheck::Match;
     };
-    match crate::auth::verify_canonical_ancestors_are_real_dirs(path) {
-        crate::auth::AncestorCheck::AllRealDirs => {},
-        crate::auth::AncestorCheck::NotRealDir => {
+    match verify_canonical_ancestors_are_real_dirs(path) {
+        AncestorCheck::AllRealDirs => {},
+        AncestorCheck::NotRealDir => {
             return IdentityCheck::Lost {
                 not_a_directory: true,
             };
         },
-        crate::auth::AncestorCheck::Missing => {
+        AncestorCheck::Missing => {
             return IdentityCheck::Lost {
                 not_a_directory: false,
             };
         },
-        crate::auth::AncestorCheck::IoError(err) => return IdentityCheck::IoError(err),
+        AncestorCheck::IoError(err) => return IdentityCheck::IoError(err),
     }
     match read_target_identity(path) {
         Ok(current) if &current == expected_id => IdentityCheck::Match,
@@ -3790,9 +3793,7 @@ fn scan_created_directory_entries(
     filter: &WatchFilter,
     canonical_path: &Path,
     canonical_root: &Path,
-    paths: &TrustedPaths,
-    data_dir: &Path,
-    access: &Arc<Access>,
+    policy: &dyn PathPolicy,
     coalescer: &mut EventCoalescer,
     now: Instant,
 ) -> (bool, bool) {
@@ -3808,9 +3809,7 @@ fn scan_created_directory_entries(
         filter,
         canonical_path,
         canonical_root,
-        paths,
-        data_dir,
-        access,
+        policy,
         coalescer,
         now,
     );
@@ -3828,9 +3827,7 @@ fn scan_created_directory_entries_with_budget(
     filter: &WatchFilter,
     canonical_path: &Path,
     canonical_root: &Path,
-    paths: &TrustedPaths,
-    data_dir: &Path,
-    access: &Arc<Access>,
+    policy: &dyn PathPolicy,
     coalescer: &mut EventCoalescer,
     now: Instant,
 ) -> bool {
@@ -3879,7 +3876,7 @@ fn scan_created_directory_entries_with_budget(
                 continue;
             };
             let is_dir = ft.is_dir();
-            if !is_contained_in_root(&entry_path, canonical_root, paths, data_dir, access) {
+            if !is_contained_in_root_with_policy(&entry_path, canonical_root, policy) {
                 if has_in_root_metadata_error(&entry_path, canonical_root) {
                     current_dir_failed = true;
                     continue;
@@ -4100,9 +4097,7 @@ fn scan_kqueue_recursive_siblings(
     filter: &WatchFilter,
     canonical_path: &Path,
     canonical_root: &Path,
-    paths: &TrustedPaths,
-    data_dir: &Path,
-    access: &Arc<Access>,
+    policy: &dyn PathPolicy,
     coalescer: &mut EventCoalescer,
     now: Instant,
 ) {
@@ -4137,7 +4132,7 @@ fn scan_kqueue_recursive_siblings(
             read_error = true;
             continue;
         };
-        if !is_contained_in_root(&entry_path, canonical_root, paths, data_dir, access) {
+        if !is_contained_in_root_with_policy(&entry_path, canonical_root, policy) {
             if has_in_root_metadata_error(&entry_path, canonical_root) {
                 read_error = true;
             }
@@ -4160,9 +4155,7 @@ fn scan_kqueue_recursive_siblings(
                 filter,
                 canonical_path,
                 canonical_root,
-                paths,
-                data_dir,
-                access,
+                policy,
                 coalescer,
                 now,
             )
@@ -4247,9 +4240,7 @@ fn reconcile_pending_state_before_terminal_flush(
     target_identity: Option<&TargetIdentity>,
     canonical_path: &Path,
     canonical_root: &Path,
-    paths: &TrustedPaths,
-    data_dir: &Path,
-    access: &Arc<Access>,
+    policy: &dyn PathPolicy,
     coalescer: &mut EventCoalescer,
     now: Instant,
 ) {
@@ -4279,9 +4270,7 @@ fn reconcile_pending_state_before_terminal_flush(
             filter,
             canonical_path,
             canonical_root,
-            paths,
-            data_dir,
-            access,
+            policy,
             coalescer,
             now,
         );
@@ -4540,9 +4529,7 @@ fn drain_pending_dir_scans(
     filter: &WatchFilter,
     canonical_path: &Path,
     canonical_root: &Path,
-    paths: &TrustedPaths,
-    data_dir: &Path,
-    access: &Arc<Access>,
+    policy: &dyn PathPolicy,
     coalescer: &mut EventCoalescer,
     now: Instant,
 ) {
@@ -4590,7 +4577,7 @@ fn drain_pending_dir_scans(
     if path_types.saturated {
         coalescer.push(WatchEventKind::Rescan, vec![canonical_path.to_path_buf()], now);
         for (dir, _, _) in due_dirs {
-            if is_contained_in_root(&dir, canonical_root, paths, data_dir, access)
+            if is_contained_in_root_with_policy(&dir, canonical_root, policy)
                 && is_real_dir_under_root(&dir, canonical_root)
             {
                 refresh_descendants_preserving_speculative(
@@ -4616,7 +4603,7 @@ fn drain_pending_dir_scans(
         }
     } else {
         for (dir, refresh_descendants, suppress_created) in due_dirs {
-            if is_contained_in_root(&dir, canonical_root, paths, data_dir, access)
+            if is_contained_in_root_with_policy(&dir, canonical_root, policy)
                 && is_real_dir_under_root(&dir, canonical_root)
             {
                 let mut scan_completed = true;
@@ -4629,9 +4616,7 @@ fn drain_pending_dir_scans(
                         filter,
                         canonical_path,
                         canonical_root,
-                        paths,
-                        data_dir,
-                        access,
+                        policy,
                         coalescer,
                         now,
                     );
@@ -4782,9 +4767,7 @@ fn process_notify_event(
     watch_generation: &mut u64,
     canonical_path: &Path,
     canonical_root: &Path,
-    paths: &TrustedPaths,
-    data_dir: &Path,
-    access: &Arc<Access>,
+    policy: &dyn PathPolicy,
     now: Instant,
 ) -> bool {
     if pending_termination.is_none()
@@ -4804,7 +4787,7 @@ fn process_notify_event(
         // path-type state (since notify's recursive root watch dereferences root symlinks).
         match check_identity(canonical_path, target_identity) {
             IdentityCheck::Match => {
-                if !is_contained_in_root(canonical_path, canonical_root, paths, data_dir, access) {
+                if !is_contained_in_root_with_policy(canonical_path, canonical_root, policy) {
                     coalescer.push(WatchEventKind::Rescan, vec![canonical_path.to_path_buf()], now);
                     return true;
                 }
@@ -5157,14 +5140,12 @@ fn process_notify_event(
         if let Some(entry) = pending_speculative_renames.take(confirmed_path)
             && entry.emit_on_confirm
             && entry.probed_is_dir == *confirmed_is_dir
-            && is_event_path_contained(
+            && is_event_path_contained_with_policy(
                 confirmed_path,
                 EventKind::Modify(ModifyKind::Name(RenameMode::To)),
                 canonical_path,
                 canonical_root,
-                paths,
-                data_dir,
-                access,
+                policy,
             )
             && filter.should_emit_with_hint(confirmed_path, Some(*confirmed_is_dir))
         {
@@ -5192,7 +5173,7 @@ fn process_notify_event(
             // Schedule a post-debounce untracked scan on `to_dir` to recover files created
             // during notify's `remove_watch(from) -> add_discovered_dir(to)` unwatch gap.
             // If `path_types` is already saturated, emit `Rescan` instead of silently skipping.
-            if is_contained_in_root(&to_dir, canonical_root, paths, data_dir, access) {
+            if is_contained_in_root_with_policy(&to_dir, canonical_root, policy) {
                 if needs_descendant_refresh {
                     refresh_descendants_preserving_speculative(
                         &to_dir,
@@ -5240,9 +5221,7 @@ fn process_notify_event(
                         filter,
                         canonical_path,
                         canonical_root,
-                        paths,
-                        data_dir,
-                        access,
+                        policy,
                         coalescer,
                         now,
                     );
@@ -5297,7 +5276,7 @@ fn process_notify_event(
     {
         for created in &remapped_paths {
             if let Some(parent) = created.parent() {
-                if is_contained_in_root(parent, canonical_root, paths, data_dir, access) {
+                if is_contained_in_root_with_policy(parent, canonical_root, policy) {
                     scan_kqueue_recursive_siblings(
                         parent,
                         path_types,
@@ -5305,9 +5284,7 @@ fn process_notify_event(
                         filter,
                         canonical_path,
                         canonical_root,
-                        paths,
-                        data_dir,
-                        access,
+                        policy,
                         coalescer,
                         now,
                     );
@@ -5323,7 +5300,7 @@ fn process_notify_event(
     if recursive {
         if matches!(event.kind, EventKind::Create(CreateKind::Folder)) {
             for dir in &remapped_paths {
-                if is_contained_in_root(dir, canonical_root, paths, data_dir, access) {
+                if is_contained_in_root_with_policy(dir, canonical_root, policy) {
                     let (found_entries, _) = scan_created_directory_entries(
                         dir,
                         false,
@@ -5332,9 +5309,7 @@ fn process_notify_event(
                         filter,
                         canonical_path,
                         canonical_root,
-                        paths,
-                        data_dir,
-                        access,
+                        policy,
                         coalescer,
                         now,
                     );
@@ -5395,7 +5370,7 @@ fn process_notify_event(
         // so skip compensating `Created` scans that would synthesize `Created` for existing files.
         if RecommendedWatcher::kind() != WatcherKind::ReadDirectoryChangesWatcher {
             for dir in &outcome.unpaired_moved_in_dirs {
-                if is_contained_in_root(dir, canonical_root, paths, data_dir, access) {
+                if is_contained_in_root_with_policy(dir, canonical_root, policy) {
                     let _ = scan_created_directory_entries(
                         dir,
                         false,
@@ -5404,9 +5379,7 @@ fn process_notify_event(
                         filter,
                         canonical_path,
                         canonical_root,
-                        paths,
-                        data_dir,
-                        access,
+                        policy,
                         coalescer,
                         now,
                     );
@@ -5462,7 +5435,7 @@ fn process_notify_event(
         let PathTypeDecision::Check(is_dir_hint) = decision else {
             continue;
         };
-        if !is_event_path_contained(&p, event.kind, canonical_path, canonical_root, paths, data_dir, access) {
+        if !is_event_path_contained_with_policy(&p, event.kind, canonical_path, canonical_root, policy) {
             if has_in_root_metadata_error(&p, canonical_root) {
                 path_types.remove_entry(&p);
                 path_types.speculative_entries.remove(&p);
@@ -5533,14 +5506,12 @@ fn process_notify_event(
     } else if !filtered.is_empty() {
         coalescer.push(kind, filtered, now);
     } else if terminal
-        && !is_event_path_contained(
+        && !is_event_path_contained_with_policy(
             canonical_path,
             event.kind,
             canonical_path,
             canonical_root,
-            paths,
-            data_dir,
-            access,
+            policy,
         )
     {
         // Native terminal event matched our watched target, but the path at `canonical_path`
@@ -5557,16 +5528,14 @@ fn record_watch_error(
     coalescer: &mut EventCoalescer,
     canonical_path: &Path,
     canonical_root: &Path,
-    paths: &TrustedPaths,
-    data_dir: &Path,
-    access: &Arc<Access>,
+    policy: &dyn PathPolicy,
     now: Instant,
 ) {
     let mut err_paths: Vec<PathBuf> = err
         .paths
         .iter()
         .filter(|p| {
-            p.as_path() == canonical_path || is_contained_in_root(p, canonical_root, paths, data_dir, access)
+            p.as_path() == canonical_path || is_contained_in_root_with_policy(p, canonical_root, policy)
         })
         .cloned()
         .collect();
@@ -5599,9 +5568,7 @@ fn process_notify_result(
     os_watcher: &Arc<Mutex<Option<RecommendedWatcher>>>,
     canonical_path: &Path,
     canonical_root: &Path,
-    paths: &TrustedPaths,
-    data_dir: &Path,
-    access: &Arc<Access>,
+    policy: &dyn PathPolicy,
     now: Instant,
 ) -> bool {
     match result {
@@ -5623,7 +5590,7 @@ fn process_notify_result(
                 }
                 if (root_data_changed || child_watch_dropped)
                     && matches!(check_identity(canonical_path, target_identity), IdentityCheck::Match)
-                    && is_contained_in_root(canonical_path, canonical_root, paths, data_dir, access)
+                    && is_contained_in_root_with_policy(canonical_path, canonical_root, policy)
                 {
                     tracker.sync_root(canonical_path, os_watcher)
                 } else {
@@ -5654,9 +5621,7 @@ fn process_notify_result(
                 watch_generation,
                 canonical_path,
                 canonical_root,
-                paths,
-                data_dir,
-                access,
+                policy,
                 now,
             );
             if terminal {
@@ -5683,41 +5648,21 @@ fn process_notify_result(
                     watch_generation,
                     canonical_path,
                     canonical_root,
-                    paths,
-                    data_dir,
-                    access,
+                    policy,
                     now,
                 ) {
                     return true;
                 }
             }
             for sync_err in sync_errors {
-                record_watch_error(
-                    sync_err,
-                    coalescer,
-                    canonical_path,
-                    canonical_root,
-                    paths,
-                    data_dir,
-                    access,
-                    now,
-                );
+                record_watch_error(sync_err, coalescer, canonical_path, canonical_root, policy, now);
             }
             false
         },
         Err(err) => {
             if RecommendedWatcher::kind() == WatcherKind::ReadDirectoryChangesWatcher {
                 if is_windows_non_fatal_error(&err) {
-                    record_watch_error(
-                        err,
-                        coalescer,
-                        canonical_path,
-                        canonical_root,
-                        paths,
-                        data_dir,
-                        access,
-                        now,
-                    );
+                    record_watch_error(err, coalescer, canonical_path, canonical_root, policy, now);
                     return false;
                 }
                 if is_windows_extended_unsupported_error(&err)
@@ -5733,13 +5678,7 @@ fn process_notify_result(
                                     )
                                 });
                             if parent_lost
-                                || !is_contained_in_root(
-                                    canonical_path,
-                                    canonical_root,
-                                    paths,
-                                    data_dir,
-                                    access,
-                                )
+                                || !is_contained_in_root_with_policy(canonical_path, canonical_root, policy)
                             {
                                 coalescer.push(
                                     WatchEventKind::Rescan,
@@ -5790,20 +5729,11 @@ fn process_notify_result(
                         return false;
                     }
                 }
-                record_watch_error(
-                    err,
-                    coalescer,
-                    canonical_path,
-                    canonical_root,
-                    paths,
-                    data_dir,
-                    access,
-                    now,
-                );
+                record_watch_error(err, coalescer, canonical_path, canonical_root, policy, now);
                 return true;
             }
 
-            record_watch_error(err, coalescer, canonical_path, canonical_root, paths, data_dir, access, now);
+            record_watch_error(err, coalescer, canonical_path, canonical_root, policy, now);
             false
         },
     }
@@ -5817,9 +5747,7 @@ fn confirm_due_speculative_renames(
     coalescer: &mut EventCoalescer,
     canonical_path: &Path,
     canonical_root: &Path,
-    paths: &TrustedPaths,
-    data_dir: &Path,
-    access: &Arc<Access>,
+    policy: &dyn PathPolicy,
     flush_now: Instant,
 ) {
     let matured = pending_speculative_renames.drain_matured(flush_now);
@@ -5830,14 +5758,12 @@ fn confirm_due_speculative_renames(
             && meta.file_type().is_dir() == entry.probed_is_dir
         {
             if entry.emit_on_confirm
-                && is_event_path_contained(
+                && is_event_path_contained_with_policy(
                     &path,
                     EventKind::Modify(ModifyKind::Name(RenameMode::To)),
                     canonical_path,
                     canonical_root,
-                    paths,
-                    data_dir,
-                    access,
+                    policy,
                 )
                 && filter.should_emit_with_hint(&path, Some(entry.probed_is_dir))
             {
@@ -5915,9 +5841,7 @@ fn run_debounce_loop(
     recursive: bool,
     canonical_path: PathBuf,
     canonical_root: PathBuf,
-    paths: TrustedPaths,
-    data_dir: PathBuf,
-    access: Arc<Access>,
+    policy: Arc<dyn PathPolicy>,
     debounce: Duration,
     tx: BatchSink,
     mut on_terminated: Option<Box<dyn FnOnce() + Send>>,
@@ -5994,9 +5918,7 @@ fn run_debounce_loop(
                         &os_watcher,
                         &canonical_path,
                         &canonical_root,
-                        &paths,
-                        &data_dir,
-                        &access,
+                        policy.as_ref(),
                         Instant::now(),
                     );
                 }
@@ -6038,9 +5960,7 @@ fn run_debounce_loop(
                                 &os_watcher,
                                 &canonical_path,
                                 &canonical_root,
-                                &paths,
-                                &data_dir,
-                                &access,
+                                policy.as_ref(),
                                 Instant::now(),
                             );
                         },
@@ -6118,9 +6038,7 @@ fn run_debounce_loop(
                             &os_watcher,
                             &canonical_path,
                             &canonical_root,
-                            &paths,
-                            &data_dir,
-                            &access,
+                            policy.as_ref(),
                             Instant::now(),
                         );
                     },
@@ -6149,14 +6067,12 @@ fn run_debounce_loop(
                             });
                         if target_restored
                             || parent_replaced
-                            || !is_event_path_contained(
+                            || !is_event_path_contained_with_policy(
                                 &canonical_path,
                                 EventKind::Remove(RemoveKind::File),
                                 &canonical_path,
                                 &canonical_root,
-                                &paths,
-                                &data_dir,
-                                &access,
+                                policy.as_ref(),
                             )
                         {
                             coalescer.push(WatchEventKind::Rescan, vec![canonical_path.clone()], event_now);
@@ -6182,9 +6098,7 @@ fn run_debounce_loop(
                     target_identity.as_ref(),
                     &canonical_path,
                     &canonical_root,
-                    &paths,
-                    &data_dir,
-                    &access,
+                    policy.as_ref(),
                     &mut coalescer,
                     Instant::now(),
                 );
@@ -6218,9 +6132,7 @@ fn run_debounce_loop(
                     &mut coalescer,
                     &canonical_path,
                     &canonical_root,
-                    &paths,
-                    &data_dir,
-                    &access,
+                    policy.as_ref(),
                     flush_now,
                 );
             } else {
@@ -6247,9 +6159,7 @@ fn run_debounce_loop(
             &filter,
             &canonical_path,
             &canonical_root,
-            &paths,
-            &data_dir,
-            &access,
+            policy.as_ref(),
             &mut coalescer,
             flush_now,
         );
@@ -6283,392 +6193,10 @@ fn run_debounce_loop(
     }
 }
 
-#[derive(Clone)]
-struct WatchIdentity {
-    requested: String,
-    lexical: PathBuf,
-    expanded: PathBuf,
-    canonical: PathBuf,
-}
-
-impl WatchIdentity {
-    fn matches(
-        &self,
-        raw: &str,
-        lexical: Option<&PathBuf>,
-        expanded: Option<&PathBuf>,
-        canonical: Option<&PathBuf>,
-    ) -> bool {
-        self.requested == raw
-            || lexical.is_some_and(|l| &self.lexical == l || &self.expanded == l || &self.canonical == l)
-            || expanded.is_some_and(|e| &self.expanded == e || &self.lexical == e || &self.canonical == e)
-            || canonical.is_some_and(|c| &self.canonical == c || &self.expanded == c || &self.lexical == c)
-    }
-}
-
-struct ActiveWatch {
-    identity: WatchIdentity,
-    engine: WatchEngine,
-}
-
-struct DrainingWatch {
-    identity: WatchIdentity,
-    cancel: WeakCancelSignal,
-}
-
-#[derive(Default)]
-struct WatcherState {
-    closed: bool,
-    next_id: u64,
-    watches: HashMap<u64, ActiveWatch>,
-    /// Weak cancellation handles for subscriptions whose OS watcher already terminated
-    /// while a `WatchStream` or JS callback pump may still hold unread batches or pending calls.
-    draining: HashMap<u64, DrainingWatch>,
-}
-
-impl WatcherState {
-    fn prune_draining(&mut self) {
-        self.draining.retain(|_, entry| entry.cancel.is_alive());
-    }
-}
-
-/// Cross-platform filesystem watcher with debouncing, `.gitignore` filtering,
-/// and NSH `capabilities.fs.read` enforcement.
-#[class]
-pub struct FileWatcher {
-    options: ResolvedWatchOptions,
-    state: Arc<Mutex<WatcherState>>,
-}
-
-impl FileWatcher {
-    fn start_watch_with_sink(
-        &mut self,
-        path: &str,
-        sys: &System,
-        sink: BatchSink,
-    ) -> Result<(PathBuf, Stop, CancelSignal), WatcherError> {
-        let watch_id = {
-            let mut guard = self.state.lock().map_err(|_| WatcherError::Io {
-                message: "watcher state lock poisoned".to_owned(),
-                code: "EIO",
-            })?;
-            if guard.closed {
-                return Err(WatcherError::Closed);
-            }
-            guard.prune_draining();
-            guard.next_id += 1;
-            guard.next_id
-        };
-
-        let target = authorize_watch_path(path, sys)?;
-        let canonical_path = target.canonical_path.clone();
-        let identity = WatchIdentity {
-            requested: target.requested.clone(),
-            lexical: target.lexical_path.clone(),
-            expanded: target.expanded_path.clone(),
-            canonical: target.canonical_path.clone(),
-        };
-        let data_dir = sys.data_dir.clone().unwrap_or_default();
-        let cancel = CancelSignal::new();
-
-        let term_state = self.state.clone();
-        let term_cancel = cancel.downgrade();
-        let on_terminated: Box<dyn FnOnce() + Send> = Box::new(move || {
-            let removed = term_state.lock().ok().and_then(|mut guard| {
-                let active = guard.watches.remove(&watch_id)?;
-                if term_cancel.has_other_holders() {
-                    guard.draining.insert(
-                        watch_id,
-                        DrainingWatch {
-                            identity: active.identity.clone(),
-                            cancel: term_cancel.clone(),
-                        },
-                    );
-                }
-                Some(active)
-            });
-            if let Some(active) = removed {
-                active.engine.mark_terminated();
-                drop(active);
-            }
-        });
-
-        let engine = WatchEngine::start_with_callbacks(
-            target,
-            self.options.clone(),
-            sys.paths.clone(),
-            data_dir,
-            sys.access.clone(),
-            sink,
-            cancel.clone(),
-            Some(on_terminated),
-        )?;
-
-        {
-            let mut guard = self.state.lock().map_err(|_| WatcherError::Io {
-                message: "watcher state lock poisoned".to_owned(),
-                code: "EIO",
-            })?;
-            if guard.closed {
-                drop(guard);
-                drop(engine);
-                return Err(WatcherError::Closed);
-            }
-            if engine.is_terminated() {
-                if cancel.downgrade().is_alive() {
-                    guard.draining.insert(
-                        watch_id,
-                        DrainingWatch {
-                            identity,
-                            cancel: cancel.downgrade(),
-                        },
-                    );
-                }
-            } else {
-                guard.watches.insert(watch_id, ActiveWatch { identity, engine });
-            }
-        }
-
-        let state = self.state.clone();
-        let stop_cancel = cancel.downgrade();
-        let stop = Stop::new(move || {
-            stop_cancel.cancel();
-            let removed = state.lock().ok().and_then(|mut guard| {
-                guard.draining.remove(&watch_id);
-                guard.watches.remove(&watch_id)
-            });
-            if let Some(mut active) = removed {
-                active.engine.stop();
-            }
-        });
-        Ok((canonical_path, stop, cancel))
-    }
-
-    /// Starts watching `path` and returns a Rust channel receiver paired with its [`Stop`] handle.
-    pub fn watch_channel(
-        &mut self,
-        path: &str,
-        sys: &System,
-    ) -> Result<(mpsc::UnboundedReceiver<Vec<FileEvent>>, Stop), WatcherError> {
-        let (tx, rx) = mpsc::unbounded_channel::<Vec<FileEvent>>();
-        let (_, stop, _) = self.start_watch_with_sink(path, sys, BatchSink::Unbounded(tx))?;
-        Ok((rx, stop))
-    }
-
-    /// Starts watching `path` and returns a cancellation-aware bounded [`WatchStream`] paired with
-    /// its [`Stop`] handle so stopping, unwatching, or closing suppresses queued batches and slow
-    /// consumers coalesce overflowed batches into a single [`WatchEventKind::Rescan`].
-    pub fn watch_stream(&mut self, path: &str, sys: &System) -> Result<(WatchStream, Stop), WatcherError> {
-        let (tx, rx) = mpsc::channel::<Vec<FileEvent>>(JS_DELIVERY_QUEUE_CAPACITY);
-        let overflow_rescan = Arc::new(AtomicBool::new(false));
-        let sink = BatchSink::Bounded {
-            tx,
-            overflow_rescan: overflow_rescan.clone(),
-        };
-        let (canonical_path, stop, cancel) = self.start_watch_with_sink(path, sys, sink)?;
-        let cancel_rx = cancel.subscribe();
-        Ok((
-            WatchStream {
-                rx,
-                overflow_rescan,
-                canonical_path,
-                cancel,
-                cancel_rx,
-            },
-            stop,
-        ))
-    }
-}
-
-#[class]
-impl FileWatcher {
-    /// Creates a new `FileWatcher` with optional configuration.
-    pub fn new(options: Option<WatchOptions>, _sys: System) -> Result<Self, JsError> {
-        let resolved = ResolvedWatchOptions::from_options(options);
-        // Validate globs eagerly so malformed patterns fail at construction.
-        WatchFilter::new(
-            PathBuf::new(),
-            resolved.respect_gitignore,
-            &resolved.ignore_patterns,
-            &resolved.include_patterns,
-        )
-        .map_err(JsError::from)?;
-
-        Ok(Self {
-            options: resolved,
-            state: Arc::new(Mutex::new(WatcherState::default())),
-        })
-    }
-
-    /// Starts watching `path` and invokes `listener` on the engine thread with debounced event batches.
-    pub fn watch(
-        &mut self,
-        path: String,
-        listener: Callback<WatchCallbackBatch>,
-        cx: CallCx<'_>,
-        sys: System,
-    ) -> Result<Stop, JsError> {
-        let (mut stream, base_stop) = self.watch_stream(&path, &sys).map_err(JsError::from)?;
-        let cancel_flag = stream.cancel_flag();
-        let task_slot: Rc<RefCell<Option<Spawned<()>>>> = Rc::new(RefCell::new(None));
-        let setup_slot = Rc::clone(&task_slot);
-        // Hand the long-lived delivery loop off from `CallCx::start` to `nsh_core::element::spawn`
-        // so `cx.start` completes immediately and `EngineControl::flush` can report `idle = true`.
-        cx.start(async move {
-            if cancel_flag.load(Ordering::SeqCst) {
-                return;
-            }
-            let clear_slot = Rc::clone(&setup_slot);
-            let spawned = spawn(async move {
-                while let Some(batch) = stream.recv().await {
-                    let call = listener.call_async(WatchCallbackBatch::new(batch, cancel_flag.clone()));
-                    if stream.race_cancel(call).await.is_none() {
-                        break;
-                    }
-                }
-                let _ = clear_slot.borrow_mut().take();
-            });
-            *setup_slot.borrow_mut() = Some(spawned);
-        });
-        Ok(Stop::new(move || {
-            drop(base_stop);
-            if let Some(spawned) = task_slot.borrow_mut().take() {
-                spawned.cancel();
-            }
-        }))
-    }
-
-    /// Stops all active watches matching `path`, resolving NSH path placeholders such as `${dataDir}`.
-    pub fn unwatch(&mut self, path: String, sys: System) -> Result<(), JsError> {
-        let lexical = resolve_lexical_watch_path(&path, &sys);
-        let expanded = resolve_without_following_leaf(&path, &sys);
-        let canonical = resolve_watch_path(&path, &sys);
-        let mut removed = Vec::new();
-        {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| JsError::Error("watcher state lock poisoned".to_owned()))?;
-            guard.prune_draining();
-
-            let active_ids: Vec<u64> = guard
-                .watches
-                .iter()
-                .filter(|(_, w)| {
-                    w.identity
-                        .matches(&path, lexical.as_ref(), expanded.as_ref(), canonical.as_ref())
-                })
-                .map(|(id, _)| *id)
-                .collect();
-            for id in active_ids {
-                if let Some(active) = guard.watches.remove(&id) {
-                    active.engine.mark_stopped();
-                    removed.push(active);
-                }
-            }
-
-            let draining_ids: Vec<u64> = guard
-                .draining
-                .iter()
-                .filter(|(_, d)| {
-                    d.identity
-                        .matches(&path, lexical.as_ref(), expanded.as_ref(), canonical.as_ref())
-                })
-                .map(|(id, _)| *id)
-                .collect();
-            for id in draining_ids {
-                if let Some(draining) = guard.draining.remove(&id) {
-                    draining.cancel.cancel();
-                }
-            }
-        }
-        for mut active in removed {
-            active.engine.stop();
-        }
-        Ok(())
-    }
-
-    /// Stops all active watches and closes this watcher permanently.
-    pub fn close(&mut self) {
-        let removed: Vec<ActiveWatch> = {
-            let Ok(mut guard) = self.state.lock() else {
-                return;
-            };
-            guard.closed = true;
-            for (_, draining) in guard.draining.drain() {
-                draining.cancel.cancel();
-            }
-            guard
-                .watches
-                .drain()
-                .map(|(_, w)| {
-                    w.engine.mark_stopped();
-                    w
-                })
-                .collect()
-        };
-        for mut active in removed {
-            active.engine.stop();
-        }
-    }
-
-    /// Returns whether this watcher has been closed.
-    #[getter]
-    pub fn is_closed(&self) -> bool {
-        self.state.lock().map(|g| g.closed).unwrap_or(true)
-    }
-
-    /// Returns the list of currently watched paths.
-    #[getter]
-    pub fn watched_paths(&self) -> Vec<String> {
-        let Ok(guard) = self.state.lock() else {
-            return Vec::new();
-        };
-        guard
-            .watches
-            .values()
-            .map(|w| w.identity.requested.clone())
-            .collect()
-    }
-}
-
-impl Drop for FileWatcher {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-
-/// Convenience module exports for `nsh-file-watcher`.
-#[module]
-pub struct FileWatcherModule;
-
-#[module(flat)]
-impl FileWatcherModule {
-    /// Watches `path` with optional configuration and invokes `listener` with debounced event batches.
-    pub fn watch(
-        path: String,
-        options: Option<WatchOptions>,
-        listener: Callback<WatchCallbackBatch>,
-        cx: CallCx<'_>,
-        sys: System,
-    ) -> Result<Stop, JsError> {
-        let mut watcher = FileWatcher::new(options, sys.clone())?;
-        let inner_stop = watcher.watch(path, listener, cx, sys)?;
-        let watcher_holder = Arc::new(Mutex::new(Some(watcher)));
-        Ok(Stop::new(move || {
-            drop(inner_stop);
-            if let Ok(mut guard) = watcher_holder.lock()
-                && let Some(mut w) = guard.take()
-            {
-                w.close();
-            }
-        }))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::AllowedRootsPolicy;
 
     #[test]
     fn rename_mode_any_clears_stale_descendants_on_dir_replace_and_move_out() {
@@ -7422,15 +6950,7 @@ mod tests {
         let outer = tempfile::tempdir().expect("tempdir");
         let root = std::fs::canonicalize(outer.path()).expect("canon root");
         std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
-        let root_str = root.to_string_lossy().into_owned();
-        let mut caps = nsh_engine::Capabilities::default();
-        caps.fs.read = vec![root_str];
-        let access = Arc::new(Access {
-            declared: caps,
-            granted: None,
-        });
-        let paths = TrustedPaths::default();
-        let data_dir = root.clone();
+        let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
         let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
 
         // Case 1: dir-rule-sensitive path vanishes before maturation -> cache purged + Rescan emitted.
@@ -7452,9 +6972,7 @@ mod tests {
             &mut coalescer,
             &root,
             &root,
-            &paths,
-            &data_dir,
-            &access,
+            policy.as_ref(),
             now,
         );
         assert_eq!(path_types.lookup(&build), None);
@@ -7475,9 +6993,7 @@ mod tests {
             &mut coalescer,
             &root,
             &root,
-            &paths,
-            &data_dir,
-            &access,
+            policy.as_ref(),
             now,
         );
         assert_eq!(path_types.lookup(&build), None);
@@ -7499,9 +7015,7 @@ mod tests {
             &mut coalescer,
             &root,
             &root,
-            &paths,
-            &data_dir,
-            &access,
+            policy.as_ref(),
             now,
         );
         assert_eq!(path_types.lookup(&build), Some(false));
@@ -9974,13 +9488,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             std::fs::rename(&outside_x, &b_build).expect("restore b/build");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -10014,9 +9522,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 now,
             );
 
@@ -10046,9 +9552,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 now,
             );
 
@@ -10075,9 +9579,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 now,
             );
 
@@ -10125,9 +9627,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 now,
             );
 
@@ -10171,9 +9671,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     now,
                 );
             }
@@ -10797,13 +10295,7 @@ mod tests {
             std::fs::write(&d1_existing, b"pre-existing").expect("write d1/sub/existing.txt");
 
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -10866,9 +10358,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     now,
                 );
             }
@@ -10980,13 +10470,7 @@ mod tests {
             std::fs::write(&d1_existing, b"pre-existing").expect("write d1/sub/existing.txt");
 
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -11042,9 +10526,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     now,
                 );
             }
@@ -11256,13 +10738,7 @@ mod tests {
             std::fs::write(&d1_existing, b"v1").expect("write existing.txt");
 
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -11311,9 +10787,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     now,
                 );
             }
@@ -11353,13 +10827,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -11408,9 +10876,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     now,
                 );
             }
@@ -11442,13 +10908,7 @@ mod tests {
             std::fs::write(d1_sub.join("existing.txt"), b"v1").expect("write existing.txt");
 
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -11496,9 +10956,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     now,
                 );
             }
@@ -11524,13 +10982,7 @@ mod tests {
             std::fs::write(&d1_existing, b"v1").expect("write existing.txt");
 
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -11573,9 +11025,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     now,
                 );
             }
@@ -11616,13 +11066,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -11675,9 +11119,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     now,
                 );
             }
@@ -11713,9 +11155,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 now + Duration::from_millis(10),
             );
             let batch2 = coalescer.flush();
@@ -11745,13 +11185,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -11803,9 +11237,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     now,
                 );
             }
@@ -11844,9 +11276,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     now + Duration::from_millis(10),
                 );
             }
@@ -11880,13 +11310,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -11934,9 +11358,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     now,
                 );
             }
@@ -11977,13 +11399,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -12039,9 +11455,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     now,
                 );
             }
@@ -12055,9 +11469,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 drain_now,
             );
@@ -12093,9 +11505,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 later,
             );
             let batch2 = coalescer.flush();
@@ -12125,13 +11535,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -12180,9 +11584,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     now,
                 );
             }
@@ -12212,9 +11614,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 now + Duration::from_millis(5),
             );
 
@@ -12226,9 +11626,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 now + Duration::from_millis(60),
             );
@@ -12255,13 +11653,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -12323,9 +11715,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     now,
                 );
             }
@@ -12360,9 +11750,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 now + Duration::from_millis(10),
             );
             let batch2 = coalescer.flush();
@@ -12388,13 +11776,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let mut coalescer = EventCoalescer::new(Duration::from_millis(50));
             let mut path_types = PathTypeTracker::seed(&root, true);
             let mut pending_speculative_renames = SpeculativeRenameQueue::new();
@@ -12409,9 +11791,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 now,
             );
@@ -12433,9 +11813,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 now + Duration::from_millis(10),
             );
@@ -12479,13 +11857,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -12531,9 +11903,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -12564,9 +11934,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t40,
             );
             assert!(path_types.speculative_entries.contains_key(&d2_build));
@@ -12581,9 +11949,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t50,
             );
@@ -12622,9 +11988,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t55,
             );
 
@@ -12637,9 +12001,7 @@ mod tests {
                 &mut coalescer,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t65,
             );
 
@@ -12672,13 +12034,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -12724,9 +12080,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -12756,9 +12110,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t40,
             );
 
@@ -12771,9 +12123,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t50,
             );
@@ -12786,9 +12136,7 @@ mod tests {
                 &mut coalescer,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t65,
             );
 
@@ -12833,13 +12181,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -12876,9 +12218,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert_eq!(path_types.lookup(&parent_build), Some(false));
@@ -12915,9 +12255,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -12957,9 +12295,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     later,
                 );
             }
@@ -12991,13 +12327,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -13033,9 +12363,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert_eq!(path_types.lookup(&parent_build), Some(true));
@@ -13070,9 +12398,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -13106,9 +12432,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     later,
                 );
             }
@@ -13151,13 +12475,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -13207,9 +12525,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -13227,9 +12543,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(60),
             );
@@ -13267,9 +12581,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(70),
                 );
             }
@@ -13302,13 +12614,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -13363,9 +12669,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -13403,9 +12707,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(5),
                 );
             }
@@ -13418,9 +12720,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(60),
             );
@@ -13457,9 +12757,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 later,
             );
             let batch2 = coalescer.flush();
@@ -13494,13 +12792,7 @@ mod tests {
         std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
         let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-        let mut caps = nsh_engine::Capabilities::default();
-        caps.fs.read.push(root.to_string_lossy().into_owned());
-        let access = Arc::new(Access {
-            declared: caps,
-            granted: None,
-        });
-        let paths = TrustedPaths::default();
+        let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
         let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
         let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
         let mut watch_generation = 0u64;
@@ -13545,9 +12837,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
         }
@@ -13564,9 +12854,7 @@ mod tests {
             &filter,
             &root,
             &root,
-            &paths,
-            Path::new(""),
-            &access,
+            policy.as_ref(),
             &mut coalescer,
             t0 + Duration::from_millis(60),
         );
@@ -13601,9 +12889,7 @@ mod tests {
             &filter,
             &root,
             &root,
-            &paths,
-            Path::new(""),
-            &access,
+            policy.as_ref(),
             &mut coalescer,
             t70 + Duration::from_millis(60),
         );
@@ -13641,9 +12927,7 @@ mod tests {
             &mut watch_generation,
             &root,
             &root,
-            &paths,
-            Path::new(""),
-            &access,
+            policy.as_ref(),
             t70 + Duration::from_millis(70),
         );
         let batch_after = coalescer.flush();
@@ -13676,13 +12960,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -13722,9 +13000,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert_eq!(path_types.lookup(&sub_build), Some(true));
@@ -13748,9 +13024,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(60),
             );
@@ -13787,9 +13061,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(70),
                 );
                 let batch = coalescer.flush();
@@ -13823,9 +13095,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(70),
                 );
                 let batch = coalescer.flush();
@@ -13847,13 +13117,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -13893,9 +13157,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert_eq!(path_types.lookup(&sub_build), Some(false));
@@ -13919,9 +13181,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(60),
             );
@@ -13960,9 +13220,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(70),
                 );
             }
@@ -13986,13 +13244,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -14027,9 +13279,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             drain_pending_dir_scans(
@@ -14040,9 +13290,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(60),
             );
@@ -14082,13 +13330,7 @@ mod tests {
             }
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -14134,9 +13376,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -14154,9 +13394,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(60),
             );
@@ -14193,9 +13431,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(70),
                 );
             }
@@ -14246,13 +13482,7 @@ mod tests {
             }
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -14296,9 +13526,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -14313,9 +13541,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(60),
             );
@@ -14350,9 +13576,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t65 + Duration::from_millis(60),
             );
@@ -14388,9 +13612,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t70 + Duration::from_millis(60),
             );
@@ -14439,13 +13661,7 @@ mod tests {
             std::fs::write(&d1_build, b"plain").expect("write d1/build");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -14502,9 +13718,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -14538,9 +13752,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -14589,9 +13801,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t300,
                 );
             }
@@ -14625,13 +13835,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -14688,9 +13892,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -14723,9 +13925,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -14758,9 +13958,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t300,
                 );
             }
@@ -14806,13 +14004,7 @@ mod tests {
             std::fs::write(&a_build, b"plain").expect("write a/build");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -14860,9 +14052,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -14893,9 +14083,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(5),
             );
             assert_eq!(path_types.lookup(&b_build), Some(false));
@@ -14934,9 +14122,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -14981,9 +14167,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t300,
                 );
             }
@@ -15011,13 +14195,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -15063,9 +14241,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -15098,9 +14274,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -15133,9 +14307,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t300,
                 );
             }
@@ -15162,13 +14334,7 @@ mod tests {
             std::fs::write(&a_build, b"plain").expect("write a/build");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -15227,9 +14393,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -15263,9 +14427,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -15312,13 +14474,7 @@ mod tests {
             }
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -15373,9 +14529,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -15413,9 +14567,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -15444,13 +14596,7 @@ mod tests {
             std::fs::write(&d1_build, b"plain").expect("write d1/sub/build");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -15493,9 +14639,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -15527,9 +14671,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -15570,13 +14712,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -15618,9 +14754,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert_eq!(path_types.lookup(&sub_build), Some(false));
@@ -15651,9 +14785,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(10),
             );
 
@@ -15666,9 +14798,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(50),
             );
@@ -15696,13 +14826,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let mut coalescer = EventCoalescer::new(debounce);
             let mut path_types = PathTypeTracker::seed(&root, true);
             let mut pending_dir_scans = HashMap::new();
@@ -15737,9 +14861,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(50),
             );
@@ -15764,13 +14886,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -15823,9 +14939,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(10),
             );
             drain_pending_dir_scans(
@@ -15836,9 +14950,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(50),
             );
@@ -15879,13 +14991,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "/d2/build\n!/d2/build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -15928,9 +15034,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -15949,9 +15053,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(60),
             );
@@ -15991,9 +15093,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(70),
             );
             let batch_after = coalescer.flush();
@@ -16022,13 +15122,7 @@ mod tests {
             std::os::unix::fs::symlink(&outside, &d1_escape).expect("symlink d1/escape -> outside");
 
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -16072,9 +15166,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -16088,9 +15180,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(60),
             );
@@ -16124,13 +15214,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -16165,9 +15249,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert_eq!(path_types.lookup(&sub_build), Some(false));
@@ -16202,9 +15284,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -16216,9 +15296,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(50),
             );
@@ -16245,13 +15323,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "/sub/build\n!/sub/build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -16285,9 +15357,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert_eq!(path_types.lookup(&sub_build), Some(true));
@@ -16321,9 +15391,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -16350,13 +15418,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -16393,9 +15455,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -16448,13 +15508,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -16491,9 +15545,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             } else {
@@ -16529,9 +15581,7 @@ mod tests {
                         &mut watch_generation,
                         &root,
                         &root,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0,
                     );
                 }
@@ -16561,9 +15611,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(5),
             );
             std::fs::write(&a_build, b"plain").expect("write a/build");
@@ -16589,9 +15637,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(5),
             );
             assert_eq!(path_types.lookup(&a_build), Some(false));
@@ -16644,9 +15690,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -16680,9 +15724,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(15),
                 );
             }
@@ -16721,9 +15763,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     later,
                 );
             }
@@ -16748,13 +15788,7 @@ mod tests {
             std::fs::create_dir(&dir_a).expect("mkdir a");
 
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -16800,9 +15834,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -16831,9 +15863,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(5),
             );
             let batch = coalescer.flush();
@@ -16868,13 +15898,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -16916,9 +15940,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert!(!path_types.saturated);
@@ -16960,9 +15982,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -16976,9 +15996,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(60),
             );
@@ -17015,9 +16033,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(70),
                 );
                 let batch2 = coalescer.flush();
@@ -17069,13 +16085,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -17118,9 +16128,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -17152,9 +16160,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(10),
             );
             std::fs::remove_dir_all(&d2_sub).expect("rm -rf d2/sub");
@@ -17168,9 +16174,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(60),
             );
@@ -17202,13 +16206,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -17243,9 +16241,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert_eq!(path_types.lookup(&sub_build), Some(false));
@@ -17286,9 +16282,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -17301,9 +16295,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(60),
             );
@@ -17329,13 +16321,7 @@ mod tests {
             std::fs::write(d1_sub.join("child.txt"), b"c").expect("write child.txt");
 
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -17378,9 +16364,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -17393,9 +16377,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(60),
             );
@@ -17439,13 +16421,7 @@ mod tests {
             }
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -17484,9 +16460,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             // Clear pending_dir_scans so `Both` simulates stale cached rename (or test Remove directly
@@ -17537,9 +16511,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -17570,13 +16542,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -17612,9 +16578,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -17637,13 +16601,7 @@ mod tests {
             let sub_other = root.join("other");
 
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -17681,9 +16639,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             if is_dir {
@@ -17713,9 +16669,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(5),
             );
             let batch = coalescer.flush();
@@ -17757,13 +16711,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -17805,9 +16753,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert_eq!(path_types.lookup(&sub_build), Some(false));
@@ -17838,9 +16784,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(10),
             );
 
@@ -17871,9 +16815,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(20),
             );
 
@@ -17885,9 +16827,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(60),
             );
@@ -17917,13 +16857,7 @@ mod tests {
             let sub2 = root.join("sub2");
 
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -17958,9 +16892,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
 
@@ -17997,9 +16929,7 @@ mod tests {
                         &mut watch_generation,
                         &root,
                         &root,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0 + Duration::from_millis(10),
                     );
                 }
@@ -18031,9 +16961,7 @@ mod tests {
                         &mut watch_generation,
                         &root,
                         &root,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0 + Duration::from_millis(10),
                     );
                 }
@@ -18046,9 +16974,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(70),
             );
@@ -18091,13 +17017,7 @@ mod tests {
                 _ => debounce,
             };
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -18132,9 +17052,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert_eq!(path_types.lookup(&sub_build), Some(false));
@@ -18163,9 +17081,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(10),
             );
 
@@ -18193,9 +17109,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(20),
             );
 
@@ -18224,9 +17138,7 @@ mod tests {
                         &mut watch_generation,
                         &root,
                         &root,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0 + Duration::from_millis(25),
                     );
                 },
@@ -18254,9 +17166,7 @@ mod tests {
                         &mut watch_generation,
                         &root,
                         &root,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0 + Duration::from_millis(25),
                     );
                 },
@@ -18285,9 +17195,7 @@ mod tests {
                         &mut watch_generation,
                         &root,
                         &root,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0 + Duration::from_millis(25),
                     );
                 },
@@ -18316,9 +17224,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + case_debounce + Duration::from_millis(50),
             );
@@ -18353,13 +17259,7 @@ mod tests {
             std::fs::write(&other1, b"o").expect("write other1");
 
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -18408,9 +17308,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -18451,13 +17349,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -18500,9 +17392,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -18531,9 +17421,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(10),
             );
             coalescer.push(
@@ -18552,9 +17440,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(60),
             );
@@ -18592,13 +17478,7 @@ mod tests {
             std::os::unix::fs::symlink(&outside, &d1_link).expect("symlink escape -> outside");
 
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -18641,9 +17521,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -18656,9 +17534,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(60),
             );
@@ -18687,13 +17563,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -18728,9 +17598,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert_eq!(path_types.lookup(&sub_build), Some(false));
@@ -18773,9 +17641,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -18788,9 +17654,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(70),
             );
@@ -18847,13 +17711,7 @@ mod tests {
             }
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -18892,9 +17750,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
 
@@ -18933,9 +17789,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -18948,9 +17802,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(70),
             );
@@ -18990,13 +17842,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -19031,9 +17877,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
 
@@ -19094,9 +17938,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -19109,9 +17951,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(70),
             );
@@ -19158,13 +17998,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -19199,9 +18033,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             std::fs::rename(&sub_ok, outside.join("ok.txt")).expect("move ok.txt outside");
@@ -19228,9 +18060,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(10),
             );
             drain_pending_dir_scans(
@@ -19241,9 +18071,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(70),
             );
@@ -19290,13 +18118,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -19331,9 +18153,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert_eq!(path_types.lookup(&old_build), Some(false));
@@ -19365,9 +18185,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(10),
             );
 
@@ -19403,9 +18221,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(15),
                 );
             }
@@ -19418,9 +18234,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(75),
             );
@@ -19472,13 +18286,7 @@ mod tests {
             }
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -19517,9 +18325,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
 
@@ -19579,9 +18385,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -19613,13 +18417,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -19654,9 +18452,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             std::fs::rename(&sub_item, &mid).expect("mv sub/item -> mid");
@@ -19703,9 +18499,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -19717,9 +18511,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(70),
             );
@@ -19756,13 +18548,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -19815,9 +18601,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(10),
             );
             let batch = coalescer.flush();
@@ -19843,13 +18627,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -19886,9 +18664,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
 
@@ -19915,9 +18691,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(5),
                 );
             }
@@ -19944,9 +18718,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(10),
             );
             let batch = coalescer.flush();
@@ -19990,13 +18762,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -20031,9 +18797,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             let _ = coalescer.flush();
@@ -20070,9 +18834,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(5),
                 );
             }
@@ -20108,13 +18870,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -20149,9 +18905,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             std::fs::remove_file(&sub_build).expect("rm sub/build");
@@ -20178,9 +18932,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(5),
             );
 
@@ -20217,9 +18969,7 @@ mod tests {
                     None,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     &mut coalescer,
                     t0 + Duration::from_millis(10),
                 );
@@ -20262,13 +19012,7 @@ mod tests {
             let sub_d_hello = sub_d.join("hello.txt");
 
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -20302,9 +19046,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert!(pending_dir_scans.contains_key(&sub));
@@ -20363,9 +19105,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -20408,13 +19148,7 @@ mod tests {
             let outside_dst = outside.join("dst");
 
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -20448,9 +19182,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert_eq!(path_types.lookup(&sub_d), Some(true));
@@ -20502,9 +19234,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -20516,9 +19246,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(10),
             );
@@ -20566,9 +19294,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t_recreate,
             );
             let t_after_window = t_recreate + RECREATED_CONFLICT_WINDOW + Duration::from_millis(20);
@@ -20594,9 +19320,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t_after_window,
             );
             let batch2 = coalescer.flush();
@@ -20636,13 +19360,7 @@ mod tests {
             }
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -20681,9 +19399,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
 
@@ -20726,9 +19442,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(5),
                 );
             }
@@ -20740,9 +19454,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(5),
             );
@@ -20792,9 +19504,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -20826,13 +19536,7 @@ mod tests {
             std::fs::write(root.join(".gitignore"), "build/\n").expect("write .gitignore");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -20867,9 +19571,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             std::fs::rename(&sub_item, &mid).expect("mv sub/item -> mid");
@@ -20903,9 +19605,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(5),
                 );
             }
@@ -20917,9 +19617,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(5),
             );
@@ -20961,9 +19659,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -21011,13 +19707,7 @@ mod tests {
             }
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -21074,9 +19764,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(5),
                 );
             }
@@ -21088,9 +19776,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(5),
             );
@@ -21124,9 +19810,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -21180,13 +19864,7 @@ mod tests {
             std::fs::write(&sub_d_child, b"hello").expect("write child.txt");
 
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -21227,9 +19905,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(5),
                 );
             }
@@ -21241,9 +19917,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(5),
             );
@@ -21275,9 +19949,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + RECREATED_CONFLICT_WINDOW + Duration::from_millis(20),
             );
             let batch2 = coalescer.flush();
@@ -21328,13 +20000,7 @@ mod tests {
                 let outside_x = outside.join("x");
 
                 let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-                let mut caps = nsh_engine::Capabilities::default();
-                caps.fs.read.push(root.to_string_lossy().into_owned());
-                let access = Arc::new(Access {
-                    declared: caps,
-                    granted: None,
-                });
-                let paths = TrustedPaths::default();
+                let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
                 let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
                 let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
                 let mut watch_generation = 0u64;
@@ -21373,9 +20039,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
                 assert_eq!(path_types.lookup(&sub_build), Some(dir_whitelist));
@@ -21419,9 +20083,7 @@ mod tests {
                         &mut watch_generation,
                         &root,
                         &root,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0 + Duration::from_millis(10),
                     );
                 }
@@ -21465,9 +20127,7 @@ mod tests {
                         &mut watch_generation,
                         &root,
                         &root,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0 + Duration::from_millis(20),
                     );
                 }
@@ -21479,9 +20139,7 @@ mod tests {
                     &filter,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     &mut coalescer,
                     t0 + debounce + Duration::from_millis(20),
                 );
@@ -21513,13 +20171,7 @@ mod tests {
                 let root_build = root.join("build");
 
                 let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-                let mut caps = nsh_engine::Capabilities::default();
-                caps.fs.read.push(root.to_string_lossy().into_owned());
-                let access = Arc::new(Access {
-                    declared: caps,
-                    granted: None,
-                });
-                let paths = TrustedPaths::default();
+                let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
                 let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
                 let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
                 let mut watch_generation = 0u64;
@@ -21558,9 +20210,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
                 assert_eq!(path_types.lookup(&sub_item), Some(dir_whitelist));
@@ -21604,9 +20254,7 @@ mod tests {
                         &mut watch_generation,
                         &root,
                         &root,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0 + Duration::from_millis(10),
                     );
                 }
@@ -21657,9 +20305,7 @@ mod tests {
                         &mut watch_generation,
                         &root,
                         &root,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0 + Duration::from_millis(20),
                     );
                 }
@@ -21695,13 +20341,7 @@ mod tests {
                 let dst = root.join("dst");
 
                 let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-                let mut caps = nsh_engine::Capabilities::default();
-                caps.fs.read.push(root.to_string_lossy().into_owned());
-                let access = Arc::new(Access {
-                    declared: caps,
-                    granted: None,
-                });
-                let paths = TrustedPaths::default();
+                let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
                 let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
                 let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
                 let mut watch_generation = 0u64;
@@ -21740,9 +20380,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
                 assert_eq!(path_types.lookup(&sub_build), Some(dir_whitelist));
@@ -21785,9 +20423,7 @@ mod tests {
                         &mut watch_generation,
                         &root,
                         &root,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0 + Duration::from_millis(10),
                     );
                 }
@@ -21826,9 +20462,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(20),
                 );
                 let batch = coalescer.flush();
@@ -21856,13 +20490,7 @@ mod tests {
             let ok_txt = root.join("ok.txt");
 
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -21897,9 +20525,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             std::fs::rename(&sub_item, &mid).expect("mv sub/item -> mid");
@@ -21933,9 +20559,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -21976,9 +20600,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(20),
                 );
             }
@@ -21990,9 +20612,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + debounce + Duration::from_millis(20),
             );
@@ -22039,13 +20659,7 @@ mod tests {
                 let root_build = root.join("build");
 
                 let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-                let mut caps = nsh_engine::Capabilities::default();
-                caps.fs.read.push(root.to_string_lossy().into_owned());
-                let access = Arc::new(Access {
-                    declared: caps,
-                    granted: None,
-                });
-                let paths = TrustedPaths::default();
+                let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
                 let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
                 let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
                 let mut watch_generation = 0u64;
@@ -22084,9 +20698,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
                 assert_eq!(path_types.lookup(&sub_item), Some(dir_whitelist));
@@ -22154,9 +20766,7 @@ mod tests {
                         &mut watch_generation,
                         &root,
                         &root,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0 + Duration::from_millis(10),
                     );
                 }
@@ -22196,13 +20806,7 @@ mod tests {
                 let outside_x = outside.join("x");
 
                 let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-                let mut caps = nsh_engine::Capabilities::default();
-                caps.fs.read.push(root.to_string_lossy().into_owned());
-                let access = Arc::new(Access {
-                    declared: caps,
-                    granted: None,
-                });
-                let paths = TrustedPaths::default();
+                let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
                 let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
                 let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
                 let mut watch_generation = 0u64;
@@ -22241,9 +20845,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
 
@@ -22300,9 +20902,7 @@ mod tests {
                         &mut watch_generation,
                         &root,
                         &root,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0 + Duration::from_millis(10),
                     );
                 }
@@ -22336,13 +20936,7 @@ mod tests {
                 let outside_x = outside.join("x");
 
                 let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-                let mut caps = nsh_engine::Capabilities::default();
-                caps.fs.read.push(root.to_string_lossy().into_owned());
-                let access = Arc::new(Access {
-                    declared: caps,
-                    granted: None,
-                });
-                let paths = TrustedPaths::default();
+                let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
                 let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
                 let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
                 let mut watch_generation = 0u64;
@@ -22381,9 +20975,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
 
@@ -22440,9 +21032,7 @@ mod tests {
                         &mut watch_generation,
                         &root,
                         &root,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0 + Duration::from_millis(10),
                     );
                 }
@@ -22471,13 +21061,7 @@ mod tests {
                 let root_build = root.join("build");
 
                 let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-                let mut caps = nsh_engine::Capabilities::default();
-                caps.fs.read.push(root.to_string_lossy().into_owned());
-                let access = Arc::new(Access {
-                    declared: caps,
-                    granted: None,
-                });
-                let paths = TrustedPaths::default();
+                let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
                 let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
                 let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
                 let mut watch_generation = 0u64;
@@ -22516,9 +21100,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
                 std::fs::rename(&sub_item, &root_build).expect("mv sub/item -> root/build");
@@ -22554,9 +21136,7 @@ mod tests {
                         &mut watch_generation,
                         &root,
                         &root,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0 + Duration::from_millis(10),
                     );
                 }
@@ -22579,9 +21159,7 @@ mod tests {
                     &mut coalescer,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + SPECULATIVE_RENAME_HOLD + Duration::from_millis(50),
                 );
                 let batch_after_hold = coalescer.flush();
@@ -22602,13 +21180,7 @@ mod tests {
                 let ok_txt = root.join("ok.txt");
 
                 let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-                let mut caps = nsh_engine::Capabilities::default();
-                caps.fs.read.push(root.to_string_lossy().into_owned());
-                let access = Arc::new(Access {
-                    declared: caps,
-                    granted: None,
-                });
-                let paths = TrustedPaths::default();
+                let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
                 let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
                 let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
                 let mut watch_generation = 0u64;
@@ -22647,9 +21219,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
                 std::fs::rename(&sub_item, &mid).expect("mv sub/item -> mid");
@@ -22696,9 +21266,7 @@ mod tests {
                         &mut watch_generation,
                         &root,
                         &root,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0 + Duration::from_millis(10),
                     );
                 }
@@ -22720,13 +21288,7 @@ mod tests {
                 let dst = root.join("dst");
 
                 let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-                let mut caps = nsh_engine::Capabilities::default();
-                caps.fs.read.push(root.to_string_lossy().into_owned());
-                let access = Arc::new(Access {
-                    declared: caps,
-                    granted: None,
-                });
-                let paths = TrustedPaths::default();
+                let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
                 let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
                 let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
                 let mut watch_generation = 0u64;
@@ -22765,9 +21327,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
                 std::fs::rename(&sub_build, &dst).expect("mv sub/build -> dst");
@@ -22803,9 +21363,7 @@ mod tests {
                         &mut watch_generation,
                         &root,
                         &root,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0 + Duration::from_millis(10),
                     );
                 }
@@ -22831,9 +21389,7 @@ mod tests {
                     &mut coalescer,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + SPECULATIVE_RENAME_HOLD + Duration::from_millis(50),
                 );
                 let batch_after_hold = coalescer.flush();
@@ -22881,13 +21437,7 @@ mod tests {
                 std::fs::create_dir(&filler_dir).expect("mkdir fill");
 
                 let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-                let mut caps = nsh_engine::Capabilities::default();
-                caps.fs.read.push(root.to_string_lossy().into_owned());
-                let access = Arc::new(Access {
-                    declared: caps,
-                    granted: None,
-                });
-                let paths = TrustedPaths::default();
+                let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
                 let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
                 let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
                 let mut watch_generation = 0u64;
@@ -22926,9 +21476,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
 
@@ -22980,9 +21528,7 @@ mod tests {
                         &mut watch_generation,
                         &root,
                         &root,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0 + Duration::from_millis(5),
                     );
                 }
@@ -23014,9 +21560,7 @@ mod tests {
                         &mut watch_generation,
                         &root,
                         &root,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0 + Duration::from_millis(6),
                     );
                 }
@@ -23044,9 +21588,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(7),
                 );
 
@@ -23079,13 +21621,7 @@ mod tests {
             std::fs::write(&first, b"first").expect("write first");
 
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -23118,9 +21654,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             for idx in 0..MAX_DIR_RENAMES {
@@ -23148,9 +21682,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(1),
                 );
             }
@@ -23213,13 +21745,7 @@ mod tests {
                     let outside_x = outside.join("x");
 
                     let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-                    let mut caps = nsh_engine::Capabilities::default();
-                    caps.fs.read.push(root.to_string_lossy().into_owned());
-                    let access = Arc::new(Access {
-                        declared: caps,
-                        granted: None,
-                    });
-                    let paths = TrustedPaths::default();
+                    let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
                     let path_types = PathTypeTracker::seed(&root, true);
 
                     let (worker_tx, worker_rx) = std_mpsc::channel();
@@ -23233,7 +21759,7 @@ mod tests {
                         let stopped = Arc::clone(&stopped);
                         let terminated = Arc::clone(&terminated);
                         let root_clone = root.clone();
-                        let access = Arc::clone(&access);
+                        let policy = Arc::clone(&policy);
                         move || {
                             run_debounce_loop(
                                 worker_rx,
@@ -23251,9 +21777,7 @@ mod tests {
                                 true,
                                 root_clone.clone(),
                                 root_clone,
-                                paths,
-                                PathBuf::new(),
-                                access,
+                                policy,
                                 debounce,
                                 BatchSink::Unbounded(batch_tx),
                                 None,
@@ -23358,13 +21882,7 @@ mod tests {
                     let root_build = root.join("build");
 
                     let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-                    let mut caps = nsh_engine::Capabilities::default();
-                    caps.fs.read.push(root.to_string_lossy().into_owned());
-                    let access = Arc::new(Access {
-                        declared: caps,
-                        granted: None,
-                    });
-                    let paths = TrustedPaths::default();
+                    let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
                     let path_types = PathTypeTracker::seed(&root, true);
 
                     let (worker_tx, worker_rx) = std_mpsc::channel();
@@ -23378,7 +21896,7 @@ mod tests {
                         let stopped = Arc::clone(&stopped);
                         let terminated = Arc::clone(&terminated);
                         let root_clone = root.clone();
-                        let access = Arc::clone(&access);
+                        let policy = Arc::clone(&policy);
                         move || {
                             run_debounce_loop(
                                 worker_rx,
@@ -23396,9 +21914,7 @@ mod tests {
                                 true,
                                 root_clone.clone(),
                                 root_clone,
-                                paths,
-                                PathBuf::new(),
-                                access,
+                                policy,
                                 debounce,
                                 BatchSink::Unbounded(batch_tx),
                                 None,
@@ -23517,13 +22033,7 @@ mod tests {
                 let outside_x = outside.join("x");
 
                 let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-                let mut caps = nsh_engine::Capabilities::default();
-                caps.fs.read.push(root.to_string_lossy().into_owned());
-                let access = Arc::new(Access {
-                    declared: caps,
-                    granted: None,
-                });
-                let paths = TrustedPaths::default();
+                let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
                 let path_types = PathTypeTracker::seed(&root, true);
 
                 let (worker_tx, worker_rx) = std_mpsc::channel();
@@ -23537,7 +22047,7 @@ mod tests {
                     let stopped = Arc::clone(&stopped);
                     let terminated = Arc::clone(&terminated);
                     let root_clone = root.clone();
-                    let access = Arc::clone(&access);
+                    let policy = Arc::clone(&policy);
                     move || {
                         run_debounce_loop(
                             worker_rx,
@@ -23555,9 +22065,7 @@ mod tests {
                             true,
                             root_clone.clone(),
                             root_clone,
-                            paths,
-                            PathBuf::new(),
-                            access,
+                            policy,
                             debounce,
                             BatchSink::Unbounded(batch_tx),
                             None,
@@ -23725,13 +22233,7 @@ mod tests {
                 }
 
                 let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-                let mut caps = nsh_engine::Capabilities::default();
-                caps.fs.read.push(root.to_string_lossy().into_owned());
-                let access = Arc::new(Access {
-                    declared: caps,
-                    granted: None,
-                });
-                let paths = TrustedPaths::default();
+                let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
                 let mut path_types = PathTypeTracker::seed(&root, true);
                 path_types.remove_entry(&root_build);
 
@@ -23746,7 +22248,7 @@ mod tests {
                     let stopped = Arc::clone(&stopped);
                     let terminated = Arc::clone(&terminated);
                     let root_clone = root.clone();
-                    let access = Arc::clone(&access);
+                    let policy = Arc::clone(&policy);
                     move || {
                         run_debounce_loop(
                             worker_rx,
@@ -23764,9 +22266,7 @@ mod tests {
                             true,
                             root_clone.clone(),
                             root_clone,
-                            paths,
-                            PathBuf::new(),
-                            access,
+                            policy,
                             Duration::ZERO,
                             BatchSink::Unbounded(batch_tx),
                             None,
@@ -23831,13 +22331,7 @@ mod tests {
             std::fs::write(&normal, b"ok").expect("write normal.txt");
 
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let mut path_types = PathTypeTracker::seed(&root, true);
             path_types.remove_entry(&normal);
 
@@ -23852,7 +22346,7 @@ mod tests {
                 let stopped = Arc::clone(&stopped);
                 let terminated = Arc::clone(&terminated);
                 let root_clone = root.clone();
-                let access = Arc::clone(&access);
+                let policy = Arc::clone(&policy);
                 move || {
                     run_debounce_loop(
                         worker_rx,
@@ -23870,9 +22364,7 @@ mod tests {
                         true,
                         root_clone.clone(),
                         root_clone,
-                        paths,
-                        PathBuf::new(),
-                        access,
+                        policy,
                         Duration::ZERO,
                         BatchSink::Unbounded(batch_tx),
                         None,
@@ -23956,13 +22448,7 @@ mod tests {
             std::fs::write(&root_build, b"plain").expect("write build");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -23996,9 +22482,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert!(pending_speculative_renames.get(&root_build).is_some());
@@ -24038,9 +22522,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(5),
                 );
             }
@@ -24055,9 +22537,7 @@ mod tests {
                 &mut coalescer,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + SPECULATIVE_RENAME_HOLD + Duration::from_millis(20),
             );
             let batch = coalescer.flush();
@@ -24085,13 +22565,7 @@ mod tests {
             std::fs::write(&root_build, b"plain").expect("write build");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -24125,9 +22599,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert!(pending_speculative_renames.get(&root_build).is_some());
@@ -24163,9 +22635,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(5),
                 );
             }
@@ -24180,9 +22650,7 @@ mod tests {
                 &mut coalescer,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + SPECULATIVE_RENAME_HOLD + Duration::from_millis(20),
             );
             let batch = coalescer.flush();
@@ -24224,13 +22692,7 @@ mod tests {
                 let outside_x = outside.join("x");
 
                 let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-                let mut caps = nsh_engine::Capabilities::default();
-                caps.fs.read.push(root.to_string_lossy().into_owned());
-                let access = Arc::new(Access {
-                    declared: caps,
-                    granted: None,
-                });
-                let paths = TrustedPaths::default();
+                let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
                 let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
                 let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
                 let mut watch_generation = 0u64;
@@ -24269,9 +22731,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
 
@@ -24322,9 +22782,7 @@ mod tests {
                         &mut watch_generation,
                         &root,
                         &root,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0 + Duration::from_millis(5),
                     );
                 }
@@ -24359,9 +22817,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
 
@@ -24419,13 +22875,7 @@ mod tests {
                     let ok_txt = root.join("ok.txt");
 
                     let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-                    let mut caps = nsh_engine::Capabilities::default();
-                    caps.fs.read.push(root.to_string_lossy().into_owned());
-                    let access = Arc::new(Access {
-                        declared: caps,
-                        granted: None,
-                    });
-                    let paths = TrustedPaths::default();
+                    let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
                     let path_types = PathTypeTracker::seed(&root, true);
 
                     let (worker_tx, worker_rx) = std_mpsc::channel();
@@ -24474,7 +22924,7 @@ mod tests {
                         let stopped = Arc::clone(&stopped);
                         let terminated = Arc::clone(&terminated);
                         let root_clone = root.clone();
-                        let access = Arc::clone(&access);
+                        let policy = Arc::clone(&policy);
                         move || {
                             run_debounce_loop(
                                 worker_rx,
@@ -24492,9 +22942,7 @@ mod tests {
                                 true,
                                 root_clone.clone(),
                                 root_clone,
-                                paths,
-                                PathBuf::new(),
-                                access,
+                                policy,
                                 debounce,
                                 BatchSink::Unbounded(batch_tx),
                                 None,
@@ -24591,13 +23039,7 @@ mod tests {
             std::fs::write(&sub_build, b"plain").expect("write sub/build");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -24630,9 +23072,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             std::fs::remove_file(&sub_build).expect("rm sub/build");
@@ -24659,9 +23099,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(5),
             );
             std::fs::write(&gitignore_path, "build\n").expect("edit .gitignore");
@@ -24673,9 +23111,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + debounce + Duration::from_millis(5),
             );
@@ -24707,13 +23143,7 @@ mod tests {
             std::fs::write(&sub_build, b"plain").expect("write sub/build");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -24746,9 +23176,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             std::fs::remove_file(&sub_build).expect("rm sub/build");
@@ -24778,9 +23206,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(5),
             );
             std::fs::write(&gitignore_path, "build\n").expect("edit .gitignore");
@@ -24812,9 +23238,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(8),
                 );
             }
@@ -24844,9 +23268,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(10),
                 );
             }
@@ -24878,13 +23300,7 @@ mod tests {
             std::fs::write(&sub_item, b"plain").expect("write sub/item");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -24917,9 +23333,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             std::fs::rename(&sub_item, &root_build).expect("mv sub/item -> root/build");
@@ -24950,9 +23364,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(5),
                 );
             }
@@ -24982,9 +23394,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(8),
             );
             let batch = coalescer.flush();
@@ -25013,13 +23423,7 @@ mod tests {
             std::fs::write(&normal, b"ok").expect("write normal.txt");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -25052,9 +23456,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             std::fs::rename(&normal, &dst).expect("mv normal.txt -> dst.txt");
@@ -25089,9 +23491,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(5),
                 );
             }
@@ -25133,13 +23533,7 @@ mod tests {
             std::fs::write(&sub_build, b"plain").expect("write sub/build");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -25172,9 +23566,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             std::fs::rename(&sub_build, &root_dst).expect("mv sub/build -> root/dst");
@@ -25209,9 +23601,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(5),
                 );
             }
@@ -25242,9 +23632,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(8),
             );
             assert!(
@@ -25274,13 +23662,7 @@ mod tests {
             std::fs::write(&root_build, b"plain").expect("write root/build");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -25314,9 +23696,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert!(pending_speculative_renames.get(&root_build).is_some());
@@ -25344,9 +23724,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(5),
             );
             assert!(
@@ -25407,13 +23785,7 @@ mod tests {
             std::fs::write(&sub_normal, b"ok").expect("write sub/normal.txt");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -25446,9 +23818,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             if saturated {
@@ -25485,9 +23855,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(5),
                 );
             }
@@ -25500,9 +23868,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + debounce + Duration::from_millis(5),
             );
@@ -25550,13 +23916,7 @@ mod tests {
         std::fs::write(&ok_txt, b"ok").expect("write ok.txt");
 
         let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-        let mut caps = nsh_engine::Capabilities::default();
-        caps.fs.read.push(root.to_string_lossy().into_owned());
-        let access = Arc::new(Access {
-            declared: caps,
-            granted: None,
-        });
-        let paths = TrustedPaths::default();
+        let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
         let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
         let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
         let mut watch_generation = 0u64;
@@ -25597,9 +23957,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
         }
@@ -25659,13 +24017,7 @@ mod tests {
         assert!(target_identity.is_some());
 
         let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-        let mut caps = nsh_engine::Capabilities::default();
-        caps.fs.read.push(root.to_string_lossy().into_owned());
-        let access = Arc::new(Access {
-            declared: caps,
-            granted: None,
-        });
-        let paths = TrustedPaths::default();
+        let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
         let path_types = PathTypeTracker::seed(&root, true);
 
         let (worker_tx, worker_rx) = std_mpsc::channel();
@@ -25679,7 +24031,7 @@ mod tests {
             let stopped = Arc::clone(&stopped);
             let terminated = Arc::clone(&terminated);
             let root_clone = root.clone();
-            let access = Arc::clone(&access);
+            let policy = Arc::clone(&policy);
             move || {
                 run_debounce_loop(
                     worker_rx,
@@ -25697,9 +24049,7 @@ mod tests {
                     true,
                     root_clone.clone(),
                     root_clone,
-                    paths,
-                    PathBuf::new(),
-                    access,
+                    policy,
                     debounce,
                     BatchSink::Unbounded(batch_tx),
                     None,
@@ -25795,13 +24145,7 @@ mod tests {
             std::fs::write(&sub_build, b"plain").expect("write sub/build");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -25834,9 +24178,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert!(path_types.priority_entries.contains_key(&sub_build));
@@ -25866,9 +24208,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(2),
             );
             std::fs::remove_dir(&sub_build).expect("rmdir sub/build");
@@ -25922,9 +24262,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(5),
                 );
             }
@@ -25937,9 +24275,7 @@ mod tests {
                     &filter,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     &mut coalescer,
                     t0 + debounce + Duration::from_millis(5),
                 );
@@ -25977,13 +24313,7 @@ mod tests {
             std::fs::write(&normal, b"ok").expect("write normal");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -26016,9 +24346,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             std::fs::rename(&normal, &dst).expect("mv normal -> dst");
@@ -26053,9 +24381,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(5),
                 );
             }
@@ -26099,13 +24425,7 @@ mod tests {
             std::fs::write(&sub_normal, b"ok").expect("write sub/normal.txt");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -26138,9 +24458,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert!(path_types.priority_entries.contains_key(&sub_build));
@@ -26174,9 +24492,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(2),
                 );
             }
@@ -26214,9 +24530,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(5),
                 );
             }
@@ -26270,13 +24584,7 @@ mod tests {
             std::fs::write(&sub_normal, b"ok").expect("write sub/normal.txt");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -26309,9 +24617,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert!(!path_types.saturated);
@@ -26340,9 +24646,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(2),
                 );
             }
@@ -26363,9 +24667,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + debounce + Duration::from_millis(5),
             );
@@ -26415,13 +24717,7 @@ mod tests {
             std::fs::write(&sub_normal, b"ok").expect("write sub/normal.txt");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -26454,9 +24750,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert_eq!(path_types.lookup(&sub_inner_build), Some(false));
@@ -26484,9 +24778,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + Duration::from_millis(2),
                 );
             }
@@ -26504,9 +24796,7 @@ mod tests {
                     &filter,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     &mut coalescer,
                     t0 + debounce + Duration::from_millis(5),
                 );
@@ -26555,13 +24845,7 @@ mod tests {
             std::fs::write(&report_txt, b"data").expect("write report.txt");
 
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -26598,9 +24882,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -26612,9 +24894,7 @@ mod tests {
                 &mut coalescer,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + SPECULATIVE_RENAME_HOLD,
             );
             assert_eq!(path_types.lookup(&report_txt), None);
@@ -26647,13 +24927,7 @@ mod tests {
             std::fs::write(&root_build, b"plain").expect("write root/build");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let mut coalescer = EventCoalescer::new(debounce);
             let mut path_types = PathTypeTracker::seed(&root, true);
             let mut pending_speculative_renames = SpeculativeRenameQueue::new();
@@ -26679,9 +24953,7 @@ mod tests {
                 &mut coalescer,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + SPECULATIVE_RENAME_HOLD,
             );
             assert_eq!(path_types.lookup(&root_build), None);
@@ -26718,13 +24990,7 @@ mod tests {
             std::fs::write(&sub_normal, b"normal").expect("write sub/normal.txt");
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
-            let paths = TrustedPaths::default();
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
             let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
             let mut watch_generation = 0u64;
@@ -26780,9 +25046,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -26817,9 +25081,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(5),
             );
 
@@ -26874,13 +25136,7 @@ mod tests {
         std::fs::remove_dir(&probe).expect("rmdir probe");
 
         let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
-        let mut caps = nsh_engine::Capabilities::default();
-        caps.fs.read.push(root.to_string_lossy().into_owned());
-        let access = Arc::new(Access {
-            declared: caps,
-            granted: None,
-        });
-        let paths = TrustedPaths::default();
+        let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
         let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
         let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
         let mut watch_generation = 0u64;
@@ -26922,9 +25178,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             let _ = coalescer.flush();
@@ -26941,9 +25195,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(60),
             );
@@ -26974,9 +25226,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0,
             );
@@ -27023,9 +25273,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             let batch = coalescer.flush();
@@ -27072,13 +25320,7 @@ mod tests {
         drop(_probe_guard);
         std::fs::remove_dir_all(&probe_dir).expect("rm probe_0400");
 
-        let mut caps = nsh_engine::Capabilities::default();
-        caps.fs.read.push(root.to_string_lossy().into_owned());
-        let access = Arc::new(Access {
-            declared: caps,
-            granted: None,
-        });
-        let paths = TrustedPaths::default();
+        let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
         let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
         let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
         let mut watch_generation = 0u64;
@@ -27121,9 +25363,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             let _ = coalescer.flush();
@@ -27140,9 +25380,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(60),
             );
@@ -27171,12 +25409,7 @@ mod tests {
             let _inner_guard = ModeRestore(inner.clone());
 
             let filter2 = WatchFilter::new(root2.clone(), true, &[], &[]).expect("filter2");
-            let mut caps2 = nsh_engine::Capabilities::default();
-            caps2.fs.read.push(root2.to_string_lossy().into_owned());
-            let access2 = Arc::new(Access {
-                declared: caps2,
-                granted: None,
-            });
+            let policy2: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root2.clone()]));
             let mut coalescer = EventCoalescer::new(debounce);
             let mut path_types = PathTypeTracker::seed_with_filter(&root2, true, Some(&filter2));
             let mut dir_renames = DirRenameTracker::new();
@@ -27206,9 +25439,7 @@ mod tests {
                 &mut watch_generation,
                 &root2,
                 &root2,
-                &paths,
-                Path::new(""),
-                &access2,
+                policy2.as_ref(),
                 t0,
             );
             let _ = coalescer.flush();
@@ -27238,9 +25469,7 @@ mod tests {
                     &mut watch_generation,
                     &root2,
                     &root2,
-                    &paths,
-                    Path::new(""),
-                    &access2,
+                    policy2.as_ref(),
                     t0 + Duration::from_millis(5),
                 );
             }
@@ -27256,9 +25485,7 @@ mod tests {
                 &filter2,
                 &root2,
                 &root2,
-                &paths,
-                Path::new(""),
-                &access2,
+                policy2.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(60),
             );
@@ -27310,9 +25537,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0,
             );
@@ -27362,9 +25587,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             let _ = coalescer.flush();
@@ -27381,9 +25604,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(60),
             );
@@ -27415,9 +25636,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0,
             );
@@ -27451,9 +25670,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(60),
             );
@@ -27505,13 +25722,7 @@ mod tests {
         std::fs::set_permissions(&outside_locked, std::fs::Permissions::from_mode(0o000))
             .expect("chmod 000 outside/locked_000");
 
-        let mut caps = nsh_engine::Capabilities::default();
-        caps.fs.read.push(root.to_string_lossy().into_owned());
-        let access = Arc::new(Access {
-            declared: caps,
-            granted: None,
-        });
-        let paths = TrustedPaths::default();
+        let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
         let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
         let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
         let mut watch_generation = 0u64;
@@ -27532,12 +25743,7 @@ mod tests {
                     .expect("chmod locked");
 
                 let filter1 = WatchFilter::new(root1.clone(), false, &[], &[]).expect("filter1");
-                let mut caps1 = nsh_engine::Capabilities::default();
-                caps1.fs.read.push(root1.to_string_lossy().into_owned());
-                let access1 = Arc::new(Access {
-                    declared: caps1,
-                    granted: None,
-                });
+                let policy1: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root1.clone()]));
                 let mut coalescer = EventCoalescer::new(debounce);
                 let mut path_types = PathTypeTracker::seed_with_filter(&root1, true, Some(&filter1));
                 let mut dir_renames = DirRenameTracker::new();
@@ -27567,9 +25773,7 @@ mod tests {
                     &mut watch_generation,
                     &root1,
                     &root1,
-                    &paths,
-                    Path::new(""),
-                    &access1,
+                    policy1.as_ref(),
                     t0,
                 );
                 assert_eq!(
@@ -27601,12 +25805,7 @@ mod tests {
                 let _guard = ModeRestore(locked.clone());
 
                 let filter1 = WatchFilter::new(root1.clone(), true, &[], &[]).expect("filter1");
-                let mut caps1 = nsh_engine::Capabilities::default();
-                caps1.fs.read.push(root1.to_string_lossy().into_owned());
-                let access1 = Arc::new(Access {
-                    declared: caps1,
-                    granted: None,
-                });
+                let policy1: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root1.clone()]));
                 let mut coalescer = EventCoalescer::new(debounce);
                 let mut path_types = PathTypeTracker::seed_with_filter(&root1, true, Some(&filter1));
                 assert_eq!(path_types.lookup(&src_build), Some(false));
@@ -27651,9 +25850,7 @@ mod tests {
                         &mut watch_generation,
                         &root1,
                         &root1,
-                        &paths,
-                        Path::new(""),
-                        &access1,
+                        policy1.as_ref(),
                         t0,
                     );
                 }
@@ -27687,12 +25884,7 @@ mod tests {
                     .expect("chmod locked");
 
                 let filter1 = WatchFilter::new(root1.clone(), false, &[], &[]).expect("filter1");
-                let mut caps1 = nsh_engine::Capabilities::default();
-                caps1.fs.read.push(root1.to_string_lossy().into_owned());
-                let access1 = Arc::new(Access {
-                    declared: caps1,
-                    granted: None,
-                });
+                let policy1: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root1.clone()]));
                 let mut coalescer = EventCoalescer::new(debounce);
                 let mut path_types = PathTypeTracker::seed_with_filter(&root1, true, Some(&filter1));
                 let mut dir_renames = DirRenameTracker::new();
@@ -27722,9 +25914,7 @@ mod tests {
                     &mut watch_generation,
                     &root1,
                     &root1,
-                    &paths,
-                    Path::new(""),
-                    &access1,
+                    policy1.as_ref(),
                     t0,
                 );
                 assert_eq!(path_types.lookup(&sub), None);
@@ -27777,9 +25967,7 @@ mod tests {
                         &mut watch_generation,
                         &root,
                         &root,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0,
                     );
                 }
@@ -27828,9 +26016,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(60),
             );
@@ -27848,9 +26034,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0,
             );
@@ -27889,9 +26073,7 @@ mod tests {
                     &filter,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     &mut coalescer,
                     t0 + Duration::from_millis(60),
                 );
@@ -27926,9 +26108,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0,
             );
@@ -27952,9 +26132,7 @@ mod tests {
                 &filter,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0,
             );
@@ -28005,8 +26183,6 @@ mod tests {
         let _outside_locked_guard = ModeRestore(outside_locked.clone());
         std::fs::set_permissions(&outside_locked, std::fs::Permissions::from_mode(0o000))
             .expect("chmod 000 outside/locked_000");
-
-        let paths = TrustedPaths::default();
         let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
         let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
         let mut watch_generation = 0u64;
@@ -28032,12 +26208,7 @@ mod tests {
                 let _guard = ModeRestore(locked.clone());
 
                 let filter1 = WatchFilter::new(root1.clone(), false, &[], &[]).expect("filter1");
-                let mut caps1 = nsh_engine::Capabilities::default();
-                caps1.fs.read.push(root1.to_string_lossy().into_owned());
-                let access1 = Arc::new(Access {
-                    declared: caps1,
-                    granted: None,
-                });
+                let policy1: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root1.clone()]));
                 let mut path_types = PathTypeTracker::seed_with_filter(&root1, true, Some(&filter1));
                 std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode))
                     .expect("chmod locked");
@@ -28076,9 +26247,7 @@ mod tests {
                         &mut watch_generation,
                         &root1,
                         &root1,
-                        &paths,
-                        Path::new(""),
-                        &access1,
+                        policy1.as_ref(),
                         t0,
                     );
                     assert_eq!(
@@ -28133,9 +26302,7 @@ mod tests {
                             &mut watch_generation,
                             &root1,
                             &root1,
-                            &paths,
-                            Path::new(""),
-                            &access1,
+                            policy1.as_ref(),
                             t0,
                         );
                     }
@@ -28163,12 +26330,7 @@ mod tests {
                 let _guard = ModeRestore(root1.clone());
 
                 let filter1 = WatchFilter::new(root1.clone(), false, &[], &[]).expect("filter1");
-                let mut caps1 = nsh_engine::Capabilities::default();
-                caps1.fs.read.push(root1.to_string_lossy().into_owned());
-                let access1 = Arc::new(Access {
-                    declared: caps1,
-                    granted: None,
-                });
+                let policy1: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root1.clone()]));
                 let mut path_types = PathTypeTracker::seed_with_filter(&root1, false, Some(&filter1));
                 std::fs::set_permissions(&root1, std::fs::Permissions::from_mode(mode)).expect("chmod root1");
 
@@ -28203,9 +26365,7 @@ mod tests {
                         &mut watch_generation,
                         &root1,
                         &root1,
-                        &paths,
-                        Path::new(""),
-                        &access1,
+                        policy1.as_ref(),
                         t0,
                     );
                     assert_eq!(
@@ -28226,12 +26386,7 @@ mod tests {
         //     and deleted `root/ephemeral` emit zero Rescan.
         {
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let escape_link = root.join("case1_escape");
             std::os::unix::fs::symlink(&outside_locked, &escape_link).expect("symlink escape");
             let escape_child = escape_link.join("child");
@@ -28273,9 +26428,7 @@ mod tests {
                         &mut watch_generation,
                         &root,
                         &root,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0,
                     );
                 }
@@ -28399,12 +26552,7 @@ mod tests {
         // 4. `scan_created_directory_entries_with_budget` enforces budget on `0o400` and escaping symlinks.
         {
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let secret = outside.join("case4_secret");
             std::fs::write(&secret, b"secret").expect("write secret");
 
@@ -28433,9 +26581,7 @@ mod tests {
                     &filter,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     &mut coalescer,
                     t0,
                 );
@@ -28469,9 +26615,7 @@ mod tests {
                     &filter,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     &mut coalescer,
                     t0,
                 );
@@ -28503,9 +26647,7 @@ mod tests {
                     &filter,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     &mut coalescer,
                     t0,
                 );
@@ -28542,14 +26684,7 @@ mod tests {
         let secret_dir = outside.join("secret_dir");
         std::fs::create_dir(&secret_dir).expect("mkdir outside/secret_dir");
         std::fs::write(secret_dir.join("exists.txt"), b"secret").expect("write exists.txt");
-
-        let paths = TrustedPaths::default();
-        let mut caps = nsh_engine::Capabilities::default();
-        caps.fs.read.push(root.to_string_lossy().into_owned());
-        let access = Arc::new(Access {
-            declared: caps,
-            granted: None,
-        });
+        let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
 
         // 1. `DirRenameTracker::remap_child_path` never traverses intermediate symlinks under
         //    `old_dest` or `conflict_from` (zero existence oracle), while real dirs and
@@ -28703,9 +26838,7 @@ mod tests {
                     &mut coalescer,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + SPECULATIVE_RENAME_HOLD,
                 );
                 let batch = coalescer.flush();
@@ -28754,9 +26887,7 @@ mod tests {
                     &mut coalescer,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + SPECULATIVE_RENAME_HOLD,
                 );
                 let batch = coalescer.flush();
@@ -28802,9 +26933,7 @@ mod tests {
                     &mut coalescer,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + SPECULATIVE_RENAME_HOLD,
                 );
                 let batch = coalescer.flush();
@@ -29028,7 +27157,6 @@ mod tests {
 
         let t0 = Instant::now();
         let debounce = Duration::from_millis(50);
-        let paths = TrustedPaths::default();
         let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
         let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
         let mut watch_generation = 0u64;
@@ -29049,12 +27177,7 @@ mod tests {
 
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
             assert!(filter.is_dir_rule_sensitive(&sub_build));
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let mut coalescer = EventCoalescer::new(debounce);
             let mut path_types = PathTypeTracker::seed_with_filter(&root, true, Some(&filter));
             let mut dir_renames = DirRenameTracker::new();
@@ -29088,9 +27211,7 @@ mod tests {
                     &mut watch_generation,
                     &root,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -29132,12 +27253,7 @@ mod tests {
             let _outside_guard = ModeRestore(outside_watched.clone());
 
             let filter = WatchFilter::new(watched.clone(), true, &[], &[]).expect("filter");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(watched.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![watched.clone()]));
 
             // Control 1: unchanged `parent/watched` (`0o755`) confirms `Renamed` with zero `Rescan`.
             {
@@ -29162,9 +27278,7 @@ mod tests {
                     &mut coalescer,
                     &watched,
                     &watched,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0 + SPECULATIVE_RENAME_HOLD,
                 );
                 let batch = coalescer.flush();
@@ -29236,9 +27350,7 @@ mod tests {
                         &mut coalescer,
                         &watched,
                         &watched,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0 + SPECULATIVE_RENAME_HOLD,
                     );
                     let batch = coalescer.flush();
@@ -29286,9 +27398,7 @@ mod tests {
                     &filter,
                     &watched,
                     &watched,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     &mut coalescer,
                     t0 + Duration::from_millis(60),
                 );
@@ -29315,7 +27425,6 @@ mod tests {
 
         let t0 = Instant::now();
         let debounce = Duration::from_millis(50);
-        let paths = TrustedPaths::default();
         let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
         let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
         let mut watch_generation = 0u64;
@@ -29339,15 +27448,10 @@ mod tests {
             let outside_foo = outside_watched.join("foo");
             std::fs::create_dir_all(&outside_watched).expect("mkdir outside/watched");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(watched.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![watched.clone()]));
             let filter = WatchFilter::new(watched.clone(), true, &[], &[])
                 .expect("filter")
-                .with_access(paths.clone(), PathBuf::new(), Arc::clone(&access));
+                .with_policy(Arc::clone(&policy));
 
             std::fs::rename(&parent, &parent_moved).expect("rename parent -> parent_moved");
             std::os::unix::fs::symlink(&outside, &parent).expect("symlink parent -> outside");
@@ -29392,9 +27496,7 @@ mod tests {
                         &mut coalescer,
                         &watched,
                         &watched,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                         t0 + SPECULATIVE_RENAME_HOLD,
                     );
                     let batch = coalescer.flush();
@@ -29429,52 +27531,41 @@ mod tests {
             let outside_watched = outside.join("watched");
             let outside_target = outside_watched.join("target.txt");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(watched.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![watched.clone()]));
             let filter = WatchFilter::new(watched.clone(), false, &[], &[]).expect("filter");
 
             // Controls: legitimate deletions (no symlinks) still pass `is_event_path_contained`
             // and emit `Removed`.
             std::fs::remove_file(&target_file).expect("rm target.txt");
             assert!(
-                is_event_path_contained(
+                is_event_path_contained_with_policy(
                     &target_file,
                     EventKind::Remove(RemoveKind::File),
                     &target_file,
                     &watched,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                 ),
                 "legitimate deleted single-file target must pass is_event_path_contained"
             );
             std::fs::remove_dir(&watched).expect("rmdir watched");
             assert!(
-                is_event_path_contained(
+                is_event_path_contained_with_policy(
                     &watched,
                     EventKind::Remove(RemoveKind::Folder),
                     &watched,
                     &watched,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                 ),
                 "legitimate rmdir watched must pass is_event_path_contained"
             );
             std::fs::remove_dir(&parent).expect("rmdir parent");
             assert!(
-                is_event_path_contained(
+                is_event_path_contained_with_policy(
                     &watched,
                     EventKind::Remove(RemoveKind::Folder),
                     &watched,
                     &watched,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                 ),
                 "legitimate rm -rf parent/watched must pass is_event_path_contained"
             );
@@ -29495,27 +27586,23 @@ mod tests {
 
                 // Single-file watch on `watched/target.txt`
                 assert!(
-                    !is_event_path_contained(
+                    !is_event_path_contained_with_policy(
                         &target_file,
                         EventKind::Remove(RemoveKind::File),
                         &target_file,
                         &watched,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                     ),
                     "outside_present={outside_present}: single-file target under symlink ancestor must fail containment"
                 );
                 // Directory watch on `watched`
                 assert!(
-                    !is_event_path_contained(
+                    !is_event_path_contained_with_policy(
                         &watched,
                         EventKind::Remove(RemoveKind::Folder),
                         &watched,
                         &watched,
-                        &paths,
-                        Path::new(""),
-                        &access,
+                        policy.as_ref(),
                     ),
                     "outside_present={outside_present}: watched dir under symlink ancestor must fail containment"
                 );
@@ -29549,9 +27636,7 @@ mod tests {
                     &mut watch_generation,
                     &target_file,
                     &watched,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
                 assert!(terminated, "terminal Remove must terminate");
@@ -29608,12 +27693,7 @@ mod tests {
                 }
             }
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(watched.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![watched.clone()]));
             let filter = WatchFilter::new(watched.clone(), false, &[], &[]).expect("filter");
 
             // Move `parent -> parent_moved` and test all 3 symlink targets:
@@ -29685,9 +27765,7 @@ mod tests {
                     &mut watch_generation,
                     &watched,
                     &watched,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
                 assert!(
@@ -29714,7 +27792,6 @@ mod tests {
     fn round66_single_file_watch_checks_identity_on_create_rename_to_and_child_paths() {
         let t0 = Instant::now();
         let debounce = Duration::from_millis(50);
-        let paths = TrustedPaths::default();
         let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
         let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
         let mut watch_generation = 0u64;
@@ -29734,12 +27811,7 @@ mod tests {
             std::fs::write(&other, b"replacement").expect("write other");
             std::fs::rename(&other, &target).expect("rename other -> target");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
 
             for kind in [
@@ -29774,9 +27846,7 @@ mod tests {
                     &mut watch_generation,
                     &target,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
                 assert!(
@@ -29814,12 +27884,7 @@ mod tests {
             std::fs::create_dir(&parent).expect("recreate parent");
             std::fs::write(&target, b"recreated").expect("write recreated target");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(parent.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![parent.clone()]));
             let filter = WatchFilter::new(parent.clone(), false, &[], &[]).expect("filter");
 
             for kind in [
@@ -29854,9 +27919,7 @@ mod tests {
                     &mut watch_generation,
                     &target,
                     &parent,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
                 assert!(
@@ -29892,12 +27955,7 @@ mod tests {
             let child = target.join("child.txt");
             std::fs::write(&child, b"child").expect("write target.txt/child.txt");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
             let mut coalescer = EventCoalescer::new(debounce);
             let mut path_types = PathTypeTracker::seed(&target, false);
@@ -29928,9 +27986,7 @@ mod tests {
                 &mut watch_generation,
                 &target,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert!(
@@ -29960,12 +28016,7 @@ mod tests {
             let target_id = read_target_identity(&target).expect("target id");
             let parent_id = read_target_identity(&root).expect("parent id");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
             let mut coalescer = EventCoalescer::new(debounce);
             let mut path_types = PathTypeTracker::seed(&target, false);
@@ -30000,9 +28051,7 @@ mod tests {
                     &mut watch_generation,
                     &target,
                     &root,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
             }
@@ -30044,9 +28093,7 @@ mod tests {
                 &mut watch_generation,
                 &target,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert!(terminated, "legitimate Remove(File) must terminate");
@@ -30063,7 +28110,6 @@ mod tests {
     fn round67_single_file_rename_any_checks_target_and_parent_identity() {
         let t0 = Instant::now();
         let debounce = Duration::from_millis(50);
-        let paths = TrustedPaths::default();
         let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
         let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
         let mut watch_generation = 0u64;
@@ -30082,12 +28128,7 @@ mod tests {
             std::fs::write(&other, b"replacement").expect("write other");
             std::fs::rename(&other, &target).expect("rename other -> target");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
             let mut coalescer = EventCoalescer::new(debounce);
             let mut path_types = PathTypeTracker::seed(&target, false);
@@ -30118,9 +28159,7 @@ mod tests {
                 &mut watch_generation,
                 &target,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert!(
@@ -30155,12 +28194,7 @@ mod tests {
             std::fs::create_dir(&parent).expect("mkdir parent");
             std::fs::write(&target, b"recreated").expect("write recreated");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(parent.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![parent.clone()]));
             let filter = WatchFilter::new(parent.clone(), false, &[], &[]).expect("filter");
             let mut coalescer = EventCoalescer::new(debounce);
             let mut path_types = PathTypeTracker::seed(&target, false);
@@ -30191,9 +28225,7 @@ mod tests {
                 &mut watch_generation,
                 &target,
                 &parent,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert!(
@@ -30224,12 +28256,7 @@ mod tests {
             std::fs::remove_file(&target).expect("rm target");
             std::fs::create_dir(&target).expect("mkdir target");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
             let mut coalescer = EventCoalescer::new(debounce);
             let mut path_types = PathTypeTracker::seed(&target, false);
@@ -30260,9 +28287,7 @@ mod tests {
                 &mut watch_generation,
                 &target,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert!(
@@ -30288,12 +28313,7 @@ mod tests {
 
             std::fs::rename(&target, &moved).expect("rename target -> moved");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
             let mut coalescer = EventCoalescer::new(debounce);
             let mut path_types = PathTypeTracker::seed(&target, false);
@@ -30324,9 +28344,7 @@ mod tests {
                 &mut watch_generation,
                 &target,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert!(hit_terminal, "legitimate move-away RenameMode::Any must return terminal=true");
@@ -30372,9 +28390,7 @@ mod tests {
                 &mut watch_generation,
                 &target,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0 + Duration::from_millis(5),
             );
             assert!(
@@ -30408,12 +28424,7 @@ mod tests {
             let target_id = read_target_identity(&target).expect("target id");
             let parent_id = read_target_identity(&root).expect("parent id");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
             let path_types = PathTypeTracker::seed_with_filter(&target, false, Some(&filter));
 
@@ -30439,7 +28450,7 @@ mod tests {
                 let terminated = Arc::clone(&terminated);
                 let target_clone = target.clone();
                 let root_clone = root.clone();
-                let access = Arc::clone(&access);
+                let policy = Arc::clone(&policy);
                 move || {
                     run_debounce_loop(
                         worker_rx,
@@ -30457,9 +28468,7 @@ mod tests {
                         false,
                         target_clone,
                         root_clone,
-                        paths,
-                        PathBuf::new(),
-                        access,
+                        policy,
                         Duration::from_millis(20),
                         BatchSink::Unbounded(batch_tx),
                         None,
@@ -30516,7 +28525,6 @@ mod tests {
     fn round69_terminal_events_handle_fsevent_bare_root_changed_and_replaced_parent() {
         let t0 = Instant::now();
         let debounce = Duration::from_millis(50);
-        let paths = TrustedPaths::default();
         let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
         let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
         let mut watch_generation = 0u64;
@@ -30547,12 +28555,7 @@ mod tests {
                 std::fs::write(&target, b"recreated").expect("write recreated");
             }
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(parent.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![parent.clone()]));
             let filter = WatchFilter::new(parent.clone(), false, &[], &[]).expect("filter");
             let mut coalescer = EventCoalescer::new(debounce);
             let mut path_types = PathTypeTracker::seed(&target, false);
@@ -30584,9 +28587,7 @@ mod tests {
                 &mut watch_generation,
                 &target,
                 &parent,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert!(hit_terminal, "hard_link_back={hard_link_back}: must return terminal=true");
@@ -30631,12 +28632,7 @@ mod tests {
                 std::fs::write(&target, b"recreated").expect("write recreated");
             }
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(parent.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![parent.clone()]));
             let filter = WatchFilter::new(parent.clone(), false, &[], &[]).expect("filter");
 
             for kind in [
@@ -30671,9 +28667,7 @@ mod tests {
                     &mut watch_generation,
                     &target,
                     &parent,
-                    &paths,
-                    Path::new(""),
-                    &access,
+                    policy.as_ref(),
                     t0,
                 );
                 assert!(
@@ -30711,12 +28705,7 @@ mod tests {
             std::fs::rename(&parent, &parent_moved).expect("rename parent");
             std::fs::create_dir_all(&watched).expect("recreate parent/watched");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(watched.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![watched.clone()]));
             let filter = WatchFilter::new(watched.clone(), false, &[], &[]).expect("filter");
             let path_types = PathTypeTracker::seed_with_filter(&watched, true, Some(&filter));
 
@@ -30741,8 +28730,7 @@ mod tests {
                 let stopped = Arc::clone(&stopped);
                 let terminated = Arc::clone(&terminated);
                 let watched_clone = watched.clone();
-                let access = Arc::clone(&access);
-                let paths_clone = paths.clone();
+                let policy = Arc::clone(&policy);
                 move || {
                     run_debounce_loop(
                         worker_rx,
@@ -30760,9 +28748,7 @@ mod tests {
                         true,
                         watched_clone.clone(),
                         watched_clone,
-                        paths_clone,
-                        PathBuf::new(),
-                        access,
+                        policy,
                         Duration::from_millis(20),
                         BatchSink::Unbounded(batch_tx),
                         None,
@@ -30824,12 +28810,7 @@ mod tests {
             let parent_id = read_target_identity(&root).expect("parent id");
             std::fs::remove_file(&target).expect("rm target");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
             let mut coalescer = EventCoalescer::new(debounce);
             let mut path_types = PathTypeTracker::seed(&target, false);
@@ -30859,9 +28840,7 @@ mod tests {
                 &mut watch_generation,
                 &target,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             ));
             let batch = coalescer.flush();
@@ -30878,12 +28857,7 @@ mod tests {
             let watched_id = read_target_identity(&watched).expect("watched id");
             std::fs::remove_dir(&watched).expect("rmdir watched");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(watched.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![watched.clone()]));
             let filter = WatchFilter::new(watched.clone(), false, &[], &[]).expect("filter");
             let mut coalescer = EventCoalescer::new(debounce);
             let mut path_types = PathTypeTracker::seed(&watched, true);
@@ -30915,9 +28889,7 @@ mod tests {
                 &mut watch_generation,
                 &watched,
                 &watched,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             ));
             let batch = coalescer.flush();
@@ -30937,12 +28909,7 @@ mod tests {
             let parent_id = read_target_identity(&parent).expect("parent id");
             std::fs::remove_dir_all(&parent).expect("rm -rf parent");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(parent.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![parent.clone()]));
             let filter = WatchFilter::new(parent.clone(), false, &[], &[]).expect("filter");
             let mut coalescer = EventCoalescer::new(debounce);
             let mut path_types = PathTypeTracker::seed(&target, false);
@@ -30972,9 +28939,7 @@ mod tests {
                 &mut watch_generation,
                 &target,
                 &parent,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             ));
             let batch = coalescer.flush();
@@ -30987,7 +28952,6 @@ mod tests {
     fn round71_move_out_and_back_root_changed_and_dir_move_self_emit_rescan() {
         let t0 = Instant::now();
         let debounce = Duration::from_millis(50);
-        let paths = TrustedPaths::default();
         let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
         let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
         let mut watch_generation = 0u64;
@@ -31020,12 +28984,7 @@ mod tests {
             } else {
                 root.clone()
             };
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(canonical_root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![canonical_root.clone()]));
             let include = if target_is_dir {
                 vec!["*.rs".to_owned()]
             } else {
@@ -31056,8 +29015,7 @@ mod tests {
                 let terminated = Arc::clone(&terminated);
                 let watched_clone = watched.clone();
                 let root_clone = canonical_root.clone();
-                let access = Arc::clone(&access);
-                let paths_clone = paths.clone();
+                let policy = Arc::clone(&policy);
                 move || {
                     run_debounce_loop(
                         worker_rx,
@@ -31075,9 +29033,7 @@ mod tests {
                         target_is_dir,
                         watched_clone,
                         root_clone,
-                        paths_clone,
-                        PathBuf::new(),
-                        access,
+                        policy,
                         Duration::from_millis(20),
                         BatchSink::Unbounded(batch_tx),
                         None,
@@ -31144,12 +29100,7 @@ mod tests {
             std::fs::rename(&watched, &moved_tmp).expect("move out");
             std::fs::rename(&moved_tmp, &watched).expect("move back");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(watched.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![watched.clone()]));
             let filter = WatchFilter::new(watched.clone(), false, &[], &["*.rs".to_owned()]).expect("filter");
             let mut coalescer = EventCoalescer::new(debounce);
             let mut path_types = PathTypeTracker::seed_with_filter(&watched, true, Some(&filter));
@@ -31179,9 +29130,7 @@ mod tests {
                 &mut watch_generation,
                 &watched,
                 &watched,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert!(hit_terminal, "dir IN_MOVE_SELF after move-out-and-back must terminate");
@@ -31211,12 +29160,7 @@ mod tests {
             let target_id = read_target_identity(&target).expect("target id");
             let parent_id = read_target_identity(&root).expect("parent id");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
             let mut coalescer = EventCoalescer::new(debounce);
             let mut path_types = PathTypeTracker::seed(&target, false);
@@ -31246,9 +29190,7 @@ mod tests {
                 &mut watch_generation,
                 &target,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert!(
@@ -31272,12 +29214,7 @@ mod tests {
             std::fs::write(&other, b"new").expect("write other");
             std::fs::rename(&other, &target).expect("replace target in-place");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
             let mut coalescer = EventCoalescer::new(debounce);
             let mut path_types = PathTypeTracker::seed(&target, false);
@@ -31307,9 +29244,7 @@ mod tests {
                 &mut watch_generation,
                 &target,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             ));
             let rm_batch = coalescer.flush();
@@ -31337,9 +29272,7 @@ mod tests {
                 &mut watch_generation,
                 &target,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             ));
             let from_batch = coalescer.flush();
@@ -31358,12 +29291,7 @@ mod tests {
             let watched_id = read_target_identity(&watched).expect("watched id");
             std::fs::rename(&watched, &moved).expect("rename watched -> moved");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(watched.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![watched.clone()]));
             let filter = WatchFilter::new(watched.clone(), false, &[], &[]).expect("filter");
             let mut coalescer = EventCoalescer::new(debounce);
             let mut path_types = PathTypeTracker::seed(&watched, true);
@@ -31395,9 +29323,7 @@ mod tests {
                 &mut watch_generation,
                 &watched,
                 &watched,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             ));
             let batch = coalescer.flush();
@@ -31422,7 +29348,6 @@ mod tests {
             .enable_time()
             .build()
             .expect("tokio runtime");
-        let paths = TrustedPaths::default();
 
         // 1. Single-file watch on `parent/target.txt`: rename `target.txt -> tmp.txt`, send
         //    `Modify(Data(Any))` (arms `FileRemoved`), rename `tmp.txt -> target.txt`, then test
@@ -31440,12 +29365,7 @@ mod tests {
             let target_id = read_target_identity(&target).expect("target id");
             let parent_id = read_target_identity(&parent).expect("parent id");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(parent.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![parent.clone()]));
             let filter = WatchFilter::new(parent.clone(), false, &[], &[]).expect("filter");
             let path_types = PathTypeTracker::seed_with_filter(&target, false, Some(&filter));
 
@@ -31461,8 +29381,7 @@ mod tests {
                 let terminated = Arc::clone(&terminated);
                 let target_clone = target.clone();
                 let parent_clone = parent.clone();
-                let access = Arc::clone(&access);
-                let paths_clone = paths.clone();
+                let policy = Arc::clone(&policy);
                 move || {
                     run_debounce_loop(
                         worker_rx,
@@ -31480,9 +29399,7 @@ mod tests {
                         false,
                         target_clone,
                         parent_clone,
-                        paths_clone,
-                        PathBuf::new(),
-                        access,
+                        policy,
                         Duration::from_millis(20),
                         BatchSink::Unbounded(batch_tx),
                         None,
@@ -31563,12 +29480,7 @@ mod tests {
             let target_id = read_target_identity(&target).expect("target id");
             let parent_id = read_target_identity(&parent).expect("parent id");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(parent.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![parent.clone()]));
             let filter = WatchFilter::new(parent.clone(), false, &[], &[]).expect("filter");
             let path_types = PathTypeTracker::seed_with_filter(&target, false, Some(&filter));
 
@@ -31584,8 +29496,7 @@ mod tests {
                 let terminated = Arc::clone(&terminated);
                 let target_clone = target.clone();
                 let parent_clone = parent.clone();
-                let access = Arc::clone(&access);
-                let paths_clone = paths.clone();
+                let policy = Arc::clone(&policy);
                 move || {
                     run_debounce_loop(
                         worker_rx,
@@ -31603,9 +29514,7 @@ mod tests {
                         false,
                         target_clone,
                         parent_clone,
-                        paths_clone,
-                        PathBuf::new(),
-                        access,
+                        policy,
                         Duration::from_millis(20),
                         BatchSink::Unbounded(batch_tx),
                         None,
@@ -31679,12 +29588,7 @@ mod tests {
             let target_id = read_target_identity(&target).expect("target id");
             let parent_id = read_target_identity(&parent).expect("parent id");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(parent.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![parent.clone()]));
             let filter = WatchFilter::new(parent.clone(), false, &[], &[]).expect("filter");
             let path_types = PathTypeTracker::seed_with_filter(&target, false, Some(&filter));
 
@@ -31700,8 +29604,7 @@ mod tests {
                 let terminated = Arc::clone(&terminated);
                 let target_clone = target.clone();
                 let parent_clone = parent.clone();
-                let access = Arc::clone(&access);
-                let paths_clone = paths.clone();
+                let policy = Arc::clone(&policy);
                 move || {
                     run_debounce_loop(
                         worker_rx,
@@ -31719,9 +29622,7 @@ mod tests {
                         false,
                         target_clone,
                         parent_clone,
-                        paths_clone,
-                        PathBuf::new(),
-                        access,
+                        policy,
                         Duration::from_millis(20),
                         BatchSink::Unbounded(batch_tx),
                         None,
@@ -31821,12 +29722,7 @@ mod tests {
             let target_id = read_target_identity(&target).expect("target id");
             let parent_id = read_target_identity(&parent).expect("parent id");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(parent.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![parent.clone()]));
             let filter = WatchFilter::new(parent.clone(), false, &[], &[]).expect("filter");
             let path_types = PathTypeTracker::seed_with_filter(&target, false, Some(&filter));
 
@@ -31842,8 +29738,7 @@ mod tests {
                 let terminated = Arc::clone(&terminated);
                 let target_clone = target.clone();
                 let parent_clone = parent.clone();
-                let access = Arc::clone(&access);
-                let paths_clone = paths.clone();
+                let policy = Arc::clone(&policy);
                 move || {
                     run_debounce_loop(
                         worker_rx,
@@ -31861,9 +29756,7 @@ mod tests {
                         false,
                         target_clone,
                         parent_clone,
-                        paths_clone,
-                        PathBuf::new(),
-                        access,
+                        policy,
                         Duration::from_millis(20),
                         BatchSink::Unbounded(batch_tx),
                         None,
@@ -31938,7 +29831,6 @@ mod tests {
             .enable_time()
             .build()
             .expect("tokio runtime");
-        let paths = TrustedPaths::default();
 
         // 1. Single-file watch on `parent/target.txt` with `pending_termination == None`:
         //    `rename(target.txt, tmp.txt) -> write(tmp.txt) -> rename(tmp.txt, target.txt)`,
@@ -31967,12 +29859,7 @@ mod tests {
             std::fs::write(&tmp_file, b"edited while away").expect("write tmp");
             std::fs::rename(&tmp_file, &target).expect("rename tmp -> target");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(parent.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![parent.clone()]));
             let filter = WatchFilter::new(parent.clone(), false, &[], &[]).expect("filter");
             let path_types = PathTypeTracker::seed_with_filter(&target, false, Some(&filter));
 
@@ -31996,8 +29883,7 @@ mod tests {
                 let terminated = Arc::clone(&terminated);
                 let target_clone = target.clone();
                 let parent_clone = parent.clone();
-                let access = Arc::clone(&access);
-                let paths_clone = paths.clone();
+                let policy = Arc::clone(&policy);
                 move || {
                     run_debounce_loop(
                         worker_rx,
@@ -32015,9 +29901,7 @@ mod tests {
                         false,
                         target_clone,
                         parent_clone,
-                        paths_clone,
-                        PathBuf::new(),
-                        access,
+                        policy,
                         Duration::from_millis(20),
                         BatchSink::Unbounded(batch_tx),
                         None,
@@ -32093,12 +29977,7 @@ mod tests {
                 _ => unreachable!(),
             };
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(parent.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![parent.clone()]));
             let filter = WatchFilter::new(parent.clone(), false, &[], &[]).expect("filter");
             let path_types = PathTypeTracker::seed_with_filter(&target, false, Some(&filter));
 
@@ -32121,8 +30000,7 @@ mod tests {
                 let terminated = Arc::clone(&terminated);
                 let target_clone = target.clone();
                 let parent_clone = parent.clone();
-                let access = Arc::clone(&access);
-                let paths_clone = paths.clone();
+                let policy = Arc::clone(&policy);
                 move || {
                     run_debounce_loop(
                         worker_rx,
@@ -32140,9 +30018,7 @@ mod tests {
                         false,
                         target_clone,
                         parent_clone,
-                        paths_clone,
-                        PathBuf::new(),
-                        access,
+                        policy,
                         Duration::from_millis(20),
                         BatchSink::Unbounded(batch_tx),
                         None,
@@ -32194,7 +30070,6 @@ mod tests {
             .enable_time()
             .build()
             .expect("tokio runtime");
-        let paths = TrustedPaths::default();
 
         // 1. Saturate `worker_rx` with > `MAX_DRAIN_PER_TICK` non-terminal events (plus continuous
         //    background flooding past `PENDING_TERMINATION_GRACE`) after moving `parent`: both
@@ -32223,12 +30098,7 @@ mod tests {
                 parent.clone()
             };
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(canonical_root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![canonical_root.clone()]));
             let filter = WatchFilter::new(canonical_root.clone(), false, &[], &[]).expect("filter");
             let path_types = PathTypeTracker::seed_with_filter(&target, target_is_dir, Some(&filter));
 
@@ -32286,8 +30156,7 @@ mod tests {
                 let terminated = Arc::clone(&terminated);
                 let target_clone = target.clone();
                 let root_clone = canonical_root.clone();
-                let access = Arc::clone(&access);
-                let paths_clone = paths.clone();
+                let policy = Arc::clone(&policy);
                 move || {
                     run_debounce_loop(
                         worker_rx,
@@ -32305,9 +30174,7 @@ mod tests {
                         target_is_dir,
                         target_clone,
                         root_clone,
-                        paths_clone,
-                        PathBuf::new(),
-                        access,
+                        policy,
                         Duration::from_millis(20),
                         BatchSink::Unbounded(batch_tx),
                         None,
@@ -32364,12 +30231,7 @@ mod tests {
             let target_id = read_target_identity(&target).expect("target id");
             let parent_id = read_target_identity(&parent).expect("parent id");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(parent.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![parent.clone()]));
             let filter = WatchFilter::new(parent.clone(), false, &[], &[]).expect("filter");
             let path_types = PathTypeTracker::seed_with_filter(&target, false, Some(&filter));
 
@@ -32404,8 +30266,7 @@ mod tests {
                 let terminated = Arc::clone(&terminated);
                 let target_clone = target.clone();
                 let parent_clone = parent.clone();
-                let access = Arc::clone(&access);
-                let paths_clone = paths.clone();
+                let policy = Arc::clone(&policy);
                 move || {
                     run_debounce_loop(
                         worker_rx,
@@ -32423,9 +30284,7 @@ mod tests {
                         false,
                         target_clone,
                         parent_clone,
-                        paths_clone,
-                        PathBuf::new(),
-                        access,
+                        policy,
                         Duration::from_millis(20),
                         BatchSink::Unbounded(batch_tx),
                         None,
@@ -32476,7 +30335,6 @@ mod tests {
             .enable_time()
             .build()
             .expect("tokio runtime");
-        let paths = TrustedPaths::default();
 
         // 1. Unheld sensitive speculative entry (`build/` dir moved in -> `emit_on_confirm = false`)
         //    plus `Create(File, root/main.rs)` under sustained `Access(Open)` / ignored `noise.log`
@@ -32495,12 +30353,7 @@ mod tests {
             let noise_log = root.join("noise.log");
             std::fs::write(&noise_log, b"noise").expect("write noise.log");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
             let path_types = PathTypeTracker::seed_with_filter(&root, true, Some(&filter));
 
@@ -32565,8 +30418,7 @@ mod tests {
                 let stopped = Arc::clone(&stopped);
                 let terminated = Arc::clone(&terminated);
                 let root_clone = root.clone();
-                let access = Arc::clone(&access);
-                let paths_clone = paths.clone();
+                let policy = Arc::clone(&policy);
                 move || {
                     run_debounce_loop(
                         worker_rx,
@@ -32584,9 +30436,7 @@ mod tests {
                         true,
                         root_clone.clone(),
                         root_clone,
-                        paths_clone,
-                        PathBuf::new(),
-                        access,
+                        policy,
                         Duration::from_millis(20),
                         BatchSink::Unbounded(batch_tx),
                         None,
@@ -32661,12 +30511,7 @@ mod tests {
             let noise_log = root.join("noise.log");
             std::fs::write(&noise_log, b"noise").expect("write noise.log");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
             let path_types = PathTypeTracker::seed_with_filter(&root, true, Some(&filter));
 
@@ -32726,8 +30571,7 @@ mod tests {
                 let stopped = Arc::clone(&stopped);
                 let terminated = Arc::clone(&terminated);
                 let root_clone = root.clone();
-                let access = Arc::clone(&access);
-                let paths_clone = paths.clone();
+                let policy = Arc::clone(&policy);
                 move || {
                     run_debounce_loop(
                         worker_rx,
@@ -32745,9 +30589,7 @@ mod tests {
                         true,
                         root_clone.clone(),
                         root_clone,
-                        paths_clone,
-                        PathBuf::new(),
-                        access,
+                        policy,
                         Duration::from_millis(20),
                         BatchSink::Unbounded(batch_tx),
                         None,
@@ -32806,12 +30648,7 @@ mod tests {
             let noise = root.join("other.txt");
             std::fs::write(&noise, b"x").expect("write other.txt");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
             let path_types = PathTypeTracker::seed_with_filter(&root, true, Some(&filter));
 
@@ -32854,8 +30691,7 @@ mod tests {
                 let stopped = Arc::clone(&stopped);
                 let terminated = Arc::clone(&terminated);
                 let root_clone = root.clone();
-                let access = Arc::clone(&access);
-                let paths_clone = paths.clone();
+                let policy = Arc::clone(&policy);
                 move || {
                     run_debounce_loop(
                         worker_rx,
@@ -32873,9 +30709,7 @@ mod tests {
                         true,
                         root_clone.clone(),
                         root_clone,
-                        paths_clone,
-                        PathBuf::new(),
-                        access,
+                        policy,
                         Duration::from_millis(20),
                         BatchSink::Unbounded(batch_tx),
                         None,
@@ -32947,7 +30781,6 @@ mod tests {
             .enable_time()
             .build()
             .expect("tokio runtime");
-        let paths = TrustedPaths::default();
 
         // 1. Recursive `Q_OVERFLOW` (`Flag::Rescan`) when `chmod 0o000 root` blocks watcher rebuild:
         //    terminal batch must contain BOTH `Error` (`EACCES`) and `Rescan([root])`, followed by EOF.
@@ -32963,12 +30796,7 @@ mod tests {
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).expect("chmod 755 root");
 
             let target_id = read_target_identity(&root).expect("target id");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
             let path_types = PathTypeTracker::seed_with_filter(&root, true, Some(&filter));
 
@@ -32992,8 +30820,7 @@ mod tests {
                 let stopped = Arc::clone(&stopped);
                 let terminated = Arc::clone(&terminated);
                 let root_clone = root.clone();
-                let access = Arc::clone(&access);
-                let paths_clone = paths.clone();
+                let policy = Arc::clone(&policy);
                 move || {
                     run_debounce_loop(
                         worker_rx,
@@ -33011,9 +30838,7 @@ mod tests {
                         true,
                         root_clone.clone(),
                         root_clone,
-                        paths_clone,
-                        PathBuf::new(),
-                        access,
+                        policy,
                         Duration::from_millis(20),
                         BatchSink::Unbounded(batch_tx),
                         None,
@@ -33067,12 +30892,7 @@ mod tests {
             let tmp = tempfile::tempdir().expect("tempdir r76_ctrl");
             let root = std::fs::canonicalize(tmp.path()).expect("canon root");
             let target_id = read_target_identity(&root).expect("target id");
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let filter = WatchFilter::new(root.clone(), false, &[], &[]).expect("filter");
             let path_types = PathTypeTracker::seed_with_filter(&root, true, Some(&filter));
 
@@ -33095,8 +30915,7 @@ mod tests {
                 let stopped = Arc::clone(&stopped);
                 let terminated = Arc::clone(&terminated);
                 let root_clone = root.clone();
-                let access = Arc::clone(&access);
-                let paths_clone = paths.clone();
+                let policy = Arc::clone(&policy);
                 move || {
                     run_debounce_loop(
                         worker_rx,
@@ -33114,9 +30933,7 @@ mod tests {
                         true,
                         root_clone.clone(),
                         root_clone,
-                        paths_clone,
-                        PathBuf::new(),
-                        access,
+                        policy,
                         Duration::from_millis(20),
                         BatchSink::Unbounded(batch_tx),
                         None,
@@ -33184,7 +31001,6 @@ mod tests {
     fn round76_terminal_flush_emits_rescan_for_held_speculative_renames_without_affecting_non_sensitive() {
         let t0 = Instant::now();
         let debounce = Duration::from_millis(50);
-        let paths = TrustedPaths::default();
         let (rebuild_tx, _rebuild_rx) = std_mpsc::channel();
         let os_watcher: Arc<Mutex<Option<RecommendedWatcher>>> = Arc::new(Mutex::new(None));
         let mut watch_generation = 0u64;
@@ -33202,12 +31018,7 @@ mod tests {
             let in_build = root.join("build");
             std::fs::write(&ext_build, b"plain").expect("write outside/build");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
             let mut coalescer = EventCoalescer::new(debounce);
             let mut path_types = PathTypeTracker::seed_with_filter(&root, true, Some(&filter));
@@ -33240,9 +31051,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert!(
@@ -33260,9 +31069,7 @@ mod tests {
                 Some(&target_id),
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(5),
             );
@@ -33298,12 +31105,7 @@ mod tests {
             let in_build = root.join("build");
             std::fs::write(&ext_build, b"plain").expect("write outside/build");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
             let path_types = PathTypeTracker::seed_with_filter(&root, true, Some(&filter));
 
@@ -33335,8 +31137,7 @@ mod tests {
                 let stopped = Arc::clone(&stopped);
                 let terminated = Arc::clone(&terminated);
                 let root_clone = root.clone();
-                let access = Arc::clone(&access);
-                let paths_clone = paths.clone();
+                let policy = Arc::clone(&policy);
                 move || {
                     run_debounce_loop(
                         worker_rx,
@@ -33354,9 +31155,7 @@ mod tests {
                         true,
                         root_clone.clone(),
                         root_clone,
-                        paths_clone,
-                        PathBuf::new(),
-                        access,
+                        policy,
                         Duration::from_millis(50),
                         BatchSink::Unbounded(batch_tx),
                         None,
@@ -33421,12 +31220,7 @@ mod tests {
             let in_normal = root.join("normal.txt");
             std::fs::write(&ext_normal, b"normal").expect("write outside/normal.txt");
 
-            let mut caps = nsh_engine::Capabilities::default();
-            caps.fs.read.push(root.to_string_lossy().into_owned());
-            let access = Arc::new(Access {
-                declared: caps,
-                granted: None,
-            });
+            let policy: Arc<dyn PathPolicy> = Arc::new(AllowedRootsPolicy::new(vec![root.clone()]));
             let filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("filter");
             let mut coalescer = EventCoalescer::new(debounce);
             let mut path_types = PathTypeTracker::seed_with_filter(&root, true, Some(&filter));
@@ -33459,9 +31253,7 @@ mod tests {
                 &mut watch_generation,
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 t0,
             );
             assert!(
@@ -33479,9 +31271,7 @@ mod tests {
                 Some(&target_id),
                 &root,
                 &root,
-                &paths,
-                Path::new(""),
-                &access,
+                policy.as_ref(),
                 &mut coalescer,
                 t0 + Duration::from_millis(5),
             );

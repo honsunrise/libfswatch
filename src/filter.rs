@@ -5,22 +5,16 @@ use std::sync::Arc;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use nsh_core::access::{Access, TrustedPaths};
 
 use crate::error::WatcherError;
+use crate::policy::PathPolicy;
 
 #[derive(Clone)]
-struct IgnoreFileAuth {
-    paths: TrustedPaths,
-    data_dir: PathBuf,
-    access: Arc<Access>,
-}
+struct IgnoreFilePolicy(Arc<dyn PathPolicy>);
 
-impl std::fmt::Debug for IgnoreFileAuth {
+impl std::fmt::Debug for IgnoreFilePolicy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("IgnoreFileAuth")
-            .field("data_dir", &self.data_dir)
-            .finish_non_exhaustive()
+        f.debug_struct("IgnoreFilePolicy").finish_non_exhaustive()
     }
 }
 
@@ -32,7 +26,7 @@ pub struct WatchFilter {
     respect_gitignore: bool,
     ignore_globs: Option<GlobSet>,
     include_globs: Option<GlobSet>,
-    auth: Option<IgnoreFileAuth>,
+    policy: Option<IgnoreFilePolicy>,
 }
 
 impl WatchFilter {
@@ -52,19 +46,15 @@ impl WatchFilter {
             respect_gitignore,
             ignore_globs,
             include_globs,
-            auth: None,
+            policy: None,
         })
     }
 
-    /// Attaches NSH filesystem read authorization context so `.gitignore`/`.ignore` files
+    /// Attaches a filesystem read-authorization policy so `.gitignore`/`.ignore` files
     /// outside granted read roots (for example sibling files in a single-file watch) are not loaded.
     #[must_use]
-    pub fn with_access(mut self, paths: TrustedPaths, data_dir: PathBuf, access: Arc<Access>) -> Self {
-        self.auth = Some(IgnoreFileAuth {
-            paths,
-            data_dir,
-            access,
-        });
+    pub fn with_policy(mut self, policy: Arc<dyn PathPolicy>) -> Self {
+        self.policy = Some(IgnoreFilePolicy(policy));
         self
     }
 
@@ -115,7 +105,7 @@ impl WatchFilter {
                 self.canonical_root.as_deref(),
                 path,
                 is_dir_hint,
-                self.auth.as_ref(),
+                self.policy.as_ref().map(|p| p.0.as_ref()),
             )
         {
             return false;
@@ -182,7 +172,7 @@ enum LayerMatch {
     Whitelist,
 }
 
-fn load_ignore_matcher(dir: &Path, filename: &str, auth: Option<&IgnoreFileAuth>) -> Option<Gitignore> {
+fn load_ignore_matcher(dir: &Path, filename: &str, policy: Option<&dyn PathPolicy>) -> Option<Gitignore> {
     let ignore_file = dir.join(filename);
     // Match Git semantics and prevent symlink escapes: never load symlink ignore files.
     let Ok(meta) = std::fs::symlink_metadata(&ignore_file) else {
@@ -191,11 +181,8 @@ fn load_ignore_matcher(dir: &Path, filename: &str, auth: Option<&IgnoreFileAuth>
     if !meta.file_type().is_file() {
         return None;
     }
-    if let Some(auth) = auth
-        && auth
-            .access
-            .authorize_file_with_paths(&ignore_file, &auth.data_dir, &auth.paths, false)
-            .is_err()
+    if let Some(policy) = policy
+        && !policy.allows_read(&ignore_file)
     {
         return None;
     }
@@ -237,7 +224,7 @@ fn is_ignored_by_ignore_files(
     canonical_root: Option<&Path>,
     target: &Path,
     is_dir_hint: Option<bool>,
-    auth: Option<&IgnoreFileAuth>,
+    policy: Option<&dyn PathPolicy>,
 ) -> bool {
     let Ok(rel) = target.strip_prefix(root) else {
         return false;
@@ -307,10 +294,10 @@ fn is_ignored_by_ignore_files(
                         ancestors_real = false;
                         continue;
                     }
-                    if let Some(matcher) = load_ignore_matcher(dir, ".ignore", auth) {
+                    if let Some(matcher) = load_ignore_matcher(dir, ".ignore", policy) {
                         ignore_matchers.push(matcher);
                     }
-                    if let Some(matcher) = load_ignore_matcher(dir, ".gitignore", auth) {
+                    if let Some(matcher) = load_ignore_matcher(dir, ".gitignore", policy) {
                         gitignore_matchers.push(matcher);
                     }
                 },
@@ -434,15 +421,10 @@ mod tests {
         let keep_log = watched_sub.join("keep.log");
         std::fs::write(&keep_log, b"keep").expect("write sub/keep.log");
 
-        let mut caps = nsh_engine::Capabilities::default();
-        caps.fs.read.push(watched.to_string_lossy().into_owned());
-        let access = Arc::new(Access {
-            declared: caps,
-            granted: None,
-        });
+        let policy = Arc::new(crate::policy::AllowedRootsPolicy::new(vec![watched.clone()]));
         let filter = WatchFilter::new(watched.clone(), true, &[], &[])
             .expect("filter")
-            .with_access(TrustedPaths::default(), PathBuf::new(), access);
+            .with_policy(policy);
 
         // Control: unchanged canonical `parent/watched` sees `foo/` sensitivity and nested `.gitignore`.
         assert!(filter.is_dir_rule_sensitive(&watched_foo));
@@ -450,15 +432,10 @@ mod tests {
 
         // Reset watched `.gitignore` to empty and construct a fresh filter before replacing `parent`.
         std::fs::write(watched.join(".gitignore"), "").expect("clear watched .gitignore");
-        let mut caps2 = nsh_engine::Capabilities::default();
-        caps2.fs.read.push(watched.to_string_lossy().into_owned());
-        let access2 = Arc::new(Access {
-            declared: caps2,
-            granted: None,
-        });
+        let policy2 = Arc::new(crate::policy::AllowedRootsPolicy::new(vec![watched.clone()]));
         let filter_replaced = WatchFilter::new(watched.clone(), true, &[], &[])
             .expect("filter2")
-            .with_access(TrustedPaths::default(), PathBuf::new(), access2);
+            .with_policy(policy2);
 
         let outside = base.join("outside");
         let outside_watched = outside.join("watched");
@@ -508,16 +485,11 @@ mod tests {
         std::fs::write(root.join(".gitignore"), "secret/\nfoo..bar\n").expect("write root .gitignore");
         std::fs::write(outside.join(".gitignore"), "other.txt\n").expect("write outside .gitignore");
 
-        let mut caps = nsh_engine::Capabilities::default();
-        caps.fs.read.push(root.to_string_lossy().into_owned());
-        let access = Arc::new(Access {
-            declared: caps,
-            granted: None,
-        });
+        let policy = Arc::new(crate::policy::AllowedRootsPolicy::new(vec![root.clone()]));
         let unauth_filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("unauth filter");
         let auth_filter = WatchFilter::new(root.clone(), true, &[], &[])
             .expect("auth filter")
-            .with_access(TrustedPaths::default(), PathBuf::new(), access);
+            .with_policy(policy);
 
         let escaped_secret = root.join("..").join("outside").join("secret");
         let escaped_other = root.join("..").join("outside").join("other.txt");
@@ -588,16 +560,11 @@ mod tests {
         let escape = root.join("escape");
         std::os::unix::fs::symlink(&secret_dir, &escape).expect("symlink escape -> secret_dir");
 
-        let mut caps = nsh_engine::Capabilities::default();
-        caps.fs.read.push(root.to_string_lossy().into_owned());
-        let access = Arc::new(Access {
-            declared: caps,
-            granted: None,
-        });
+        let policy = Arc::new(crate::policy::AllowedRootsPolicy::new(vec![root.clone()]));
         let unauth_filter = WatchFilter::new(root.clone(), true, &[], &[]).expect("unauth filter");
         let auth_filter = WatchFilter::new(root.clone(), true, &[], &[])
             .expect("auth filter")
-            .with_access(TrustedPaths::default(), PathBuf::new(), access);
+            .with_policy(policy);
 
         // 1. `root/sub/./build` (`sub -> other` with `other/.gitignore = "!build/\n"`) never loads `other/.gitignore`.
         let sub_dot_build = PathBuf::from(format!("{}/sub/./build", root.display()));

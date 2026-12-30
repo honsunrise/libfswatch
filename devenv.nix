@@ -28,7 +28,10 @@
     cd "$DEVENV_ROOT"
     taplo format --check
     cargo fmt --all -- --check
-    cargo clippy --locked --all-targets -- -D warnings
-    cargo test --locked
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy -p libfswatch --no-default-features --all-targets -- -D warnings
+    cargo test --workspace
+    cargo test -p libfswatch --no-default-features
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
   '';
 }

@@ -1,8 +1,10 @@
-//! Error types for `nsh-file-watcher` with stable NSH/Node error codes.
+//! Error types for `libfswatch` with stable machine-readable error codes.
 
 use std::fmt;
+use std::io::ErrorKind;
 
-use nsh_core::element::{JsError, codes};
+/// Stable error code for capability or access denials.
+pub const ERR_ACCESS_DENIED: &str = "ERR_ACCESS_DENIED";
 
 /// Error returned by filesystem watching operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,7 +31,7 @@ pub enum WatcherError {
     Io {
         /// Human-readable message.
         message: String,
-        /// Optional Node-compatible error code (`EACCES`, `ENOENT`, `EIO`, ...).
+        /// Node-compatible error code (`EACCES`, `ENOENT`, `EIO`, ...).
         code: &'static str,
     },
 }
@@ -38,7 +40,7 @@ impl WatcherError {
     /// Returns the stable error code associated with this error.
     pub fn code(&self) -> &'static str {
         match self {
-            Self::AccessDenied { .. } => codes::ACCESS_DENIED,
+            Self::AccessDenied { .. } => ERR_ACCESS_DENIED,
             Self::NotFound { .. } => "ENOENT",
             Self::InvalidInput(_) => "EINVAL",
             Self::Closed => "ERR_WATCHER_CLOSED",
@@ -61,9 +63,35 @@ impl fmt::Display for WatcherError {
 
 impl std::error::Error for WatcherError {}
 
+/// Maps a [`std::io::Error`] to a stable POSIX / Node-compatible error code string.
+pub fn io_error_code(error: &std::io::Error) -> &'static str {
+    match error.kind() {
+        ErrorKind::NotFound => "ENOENT",
+        ErrorKind::PermissionDenied => "EACCES",
+        ErrorKind::AlreadyExists => "EEXIST",
+        ErrorKind::InvalidInput => "EINVAL",
+        ErrorKind::NotADirectory => "ENOTDIR",
+        ErrorKind::IsADirectory => "EISDIR",
+        ErrorKind::DirectoryNotEmpty => "ENOTEMPTY",
+        ErrorKind::StorageFull => "ENOSPC",
+        ErrorKind::ReadOnlyFilesystem => "EROFS",
+        ErrorKind::TooManyLinks => "EMLINK",
+        ErrorKind::BrokenPipe => "EPIPE",
+        ErrorKind::TimedOut => "ETIMEDOUT",
+        ErrorKind::Interrupted => "EINTR",
+        ErrorKind::WouldBlock => "EAGAIN",
+        ErrorKind::ResourceBusy => "EBUSY",
+        ErrorKind::CrossesDevices => "EXDEV",
+        ErrorKind::FileTooLarge => "EFBIG",
+        ErrorKind::InvalidFilename => "ENAMETOOLONG",
+        ErrorKind::Unsupported => "ENOTSUP",
+        _ => "EIO",
+    }
+}
+
 impl From<std::io::Error> for WatcherError {
     fn from(error: std::io::Error) -> Self {
-        let code = nsh_core::element::io_code(&error).unwrap_or("EIO");
+        let code = io_error_code(&error);
         Self::Io {
             message: error.to_string(),
             code,
@@ -96,8 +124,11 @@ impl From<notify::Error> for WatcherError {
     }
 }
 
-impl From<WatcherError> for JsError {
+#[cfg(feature = "nsh")]
+impl From<WatcherError> for nsh_core::element::JsError {
     fn from(error: WatcherError) -> Self {
+        use nsh_core::element::JsError;
+
         match error {
             WatcherError::AccessDenied { message, path } => JsError::access_denied(message, "fs", path),
             WatcherError::NotFound { message, path } => {
