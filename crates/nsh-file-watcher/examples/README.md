@@ -1,6 +1,6 @@
 # nsh-file-watcher Examples
 
-Standalone [Native Shell (NSH)](https://nsh.dev) (`0.11.1`) TSX application demonstrating cross-platform filesystem watching with `nsh-file-watcher` (backed by [`libfswatch`](https://github.com/honsunrise/libfswatch)).
+Standalone [Native Shell (NSH)](https://nsh.dev) (`0.12.0`) TSX application demonstrating cross-platform filesystem watching with `nsh-file-watcher` (backed by [`libfswatch`](https://github.com/honsunrise/libfswatch)).
 
 | Example | APIs Demonstrated | Capabilities |
 | --- | --- | --- |

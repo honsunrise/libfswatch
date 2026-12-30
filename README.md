@@ -83,7 +83,7 @@ const stopOne = watcher.watch("/path/to/workspace", (events) => {
 
 ## Examples
 
-A complete, standalone Native Shell (`0.11.1`) TSX example application lives under [`crates/nsh-file-watcher/examples/`](crates/nsh-file-watcher/examples/README.md):
+A complete, standalone Native Shell (`0.12.0`) TSX example application lives under [`crates/nsh-file-watcher/examples/`](crates/nsh-file-watcher/examples/README.md):
 
 - [`crates/nsh-file-watcher/examples/workspace-watcher`](crates/nsh-file-watcher/examples/workspace-watcher): Interactive Workspace File Watcher demonstrating `watch` / `FileWatcher`, debounced native OS filesystem event streaming, live file creation and modification via `fs/promises`, and cleanup cancellation.
 
@@ -97,7 +97,7 @@ A complete, standalone Native Shell (`0.11.1`) TSX example application lives und
 
 ## Known Upstream Limitations
 
-- **Windows long paths (`>= 260` bytes) and unpaired UTF-16 surrogate filenames under short granted roots (`nsh-core 0.11.1`)**: `nsh_core::access::Access::authorize_file_with_paths` strips the Windows verbatim `\\?\` prefix for short UTF-8 paths (`< 260` bytes) while retaining `\\?\` for paths `>= 260` bytes or containing unpaired UTF-16 surrogates, then compares them via `Path::starts_with`. Because `nsh-file-watcher` strictly delegates all capability authorization to `nsh_core::access::Access`, events for such child paths under a short granted root are rejected until `nsh-core` normalizes verbatim prefixes uniformly during root comparison.
+- **Windows long paths (`>= 260` bytes) and unpaired UTF-16 surrogate filenames under short granted roots (`nsh-core 0.12.0`)**: `nsh_core::access::Access::authorize_file_with_paths` strips the Windows verbatim `\\?\` prefix for short UTF-8 paths (`< 260` bytes) while retaining `\\?\` for paths `>= 260` bytes or containing unpaired UTF-16 surrogates, then compares them via `Path::starts_with`. Because `nsh-file-watcher` strictly delegates all capability authorization to `nsh_core::access::Access`, events for such child paths under a short granted root are rejected until `nsh-core` normalizes verbatim prefixes uniformly during root comparison.
 
 ## Development
 
@@ -105,7 +105,7 @@ This repository uses [devenv](https://devenv.sh/) (native 2.x workflow) with:
 
 - Pinned Rust toolchain in `rust-toolchain.toml` (`1.99.1`, MSRV `1.97`) via `oxalica/rust-overlay`
 - Nightly `rustfmt` (`RUSTFMT`) and `taplo` for Rust and TOML formatting
-- Native Shell CLI (`nsh 0.11.1`) via [`honsunrise/nsh-nix`](https://github.com/honsunrise/nsh-nix)
+- Native Shell CLI (`nsh 0.12.0`) via [`honsunrise/nsh-nix`](https://github.com/honsunrise/nsh-nix)
 
 ```sh
 devenv shell -- bash -lc '
